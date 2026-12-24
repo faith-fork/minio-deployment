@@ -9,5 +9,6 @@ keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth,clientAuth
 subjectAltName = {{ (['DNS:localhost', 'IP:127.0.0.1']
   + (groups['minio'] | map('regex_replace', '^', 'DNS:') | list)
+  + (minio_pools.aliases.values() | map('regex_replace', '^', 'DNS:') | list)
   + (groups['minio'] | map('extract', hostvars, 'ansible_host') | map('regex_replace', '^', 'IP:') | list)
   + minio_tls_extra_sans) | join(',') }}

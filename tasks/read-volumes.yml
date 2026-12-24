@@ -1,0 +1,20 @@
+---
+# Read-only. Sets existing_volumes to the MINIO_VOLUMES of a MinIO already on the server.
+- name: Read MINIO_VOLUMES of an existing MinIO
+  ansible.builtin.shell: >-
+    sed -nE "s/^ *(export +)?MINIO_VOLUMES=//p" /etc/default/minio /etc/minio/config.env 2>/dev/null
+    | tr -d "\"'" | tr "\n" " "
+  register: volumes_read
+  changed_when: false
+  failed_when: false
+
+- name: Read the MinIO service state
+  ansible.builtin.command: systemctl is-active minio
+  register: state_read
+  changed_when: false
+  failed_when: false
+
+- name: Note the existing MINIO_VOLUMES
+  ansible.builtin.set_fact:
+    existing_volumes: "{{ volumes_read.stdout | default('') | trim }}"
+    minio_state: "{{ state_read.stdout | default('') | trim }}"

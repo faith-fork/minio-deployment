@@ -1,8 +1,8 @@
 {% for d in disk_plan.drives %}
-{{ 'FORMAT' if d.action == 'format' else 'keep  ' }} {{ d.path }} {{ d.size_h }} {{ d.serial }} -> {{ d.label }} {{ d.mount }}{{ ' (WIPES ' ~ d.had ~ ')' if d.had | default('') else '' }}
+{{ 'keep  ' if d.action != 'format' else 'in use now, would FORMAT' if d.preview | default(false) else 'FORMAT' }} {{ d.path }} {{ d.size_h }} {{ d.serial }} -> {{ d.label }} {{ d.mount }}{{ ' (WIPES ' ~ d.had ~ ')' if d.had | default('') else '' }}
 {% endfor %}
 {% for d in disk_plan.spares %}
-spare  {{ d.path }} {{ d.size_h }} {{ d.serial }}
+{{ 'in use now, would be spare' if d.preview | default(false) else 'spare ' }} {{ d.path }} {{ d.size_h }} {{ d.serial }}
 {% endfor %}
 {% for d in disk_plan.not_used %}
 skip   {{ d.path }} {{ d.size_h }}: {{ d.reason }}

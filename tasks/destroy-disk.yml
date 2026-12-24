@@ -4,9 +4,9 @@
     path: "{{ drive.mount }}"
     state: absent
 
-- name: "Check that {{ drive.path }} is unmounted and is still {{ drive.label }}"
+- name: "Check that {{ drive.path }} is unmounted and its label is still {{ drive.label or 'empty' }}"
   ansible.builtin.shell: |
-    ! findmnt -n -S {{ drive.path }} && [ "$(blkid -p -o value -s LABEL {{ drive.path }})" = {{ drive.label }} ]
+    ! findmnt -n -S {{ drive.path }} && [ "$(blkid -p -o value -s LABEL {{ drive.path }})" = {{ drive.label | quote }} ]
   changed_when: false
 
 # wipefs also refuses by itself if the disk is still in use

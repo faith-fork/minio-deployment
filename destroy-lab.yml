@@ -11,13 +11,17 @@
     - name: Check that this is the expected server
       ansible.builtin.import_tasks: tasks/check-node.yml
 
+    - name: Read the settings of an existing MinIO
+      ansible.builtin.import_tasks: tasks/read-volumes.yml
+
     - name: Find MinIO drives (read-only)
       minio_disk_plan:
-        drives: "{{ minio_drives_per_node }}"
+        drives: 1            # ignored with existing_only
         label_prefix: "{{ minio_label_prefix }}"
         mount_prefix: "{{ minio_mount_prefix }}"
         exclude: "{{ minio_exclude_disks }}"
         existing_only: true
+        data_paths: "{{ (existing_volumes | minio_volume_info).paths }}"
       register: destroy_plan
       when: minio_manage_disks
 
@@ -45,7 +49,8 @@
         prompt: >-
           This PERMANENTLY deletes cluster "{{ minio_cluster_name }}" and ALL its objects on
           {% for h in ansible_play_hosts %}{{ h }} ({{ hostvars[h].ansible_host }}){{ ', ' if not loop.last }}{% endfor %}.
-          {{ 'WARNING: no cluster ID on ' ~ unidentified | join(', ') ~ ', so check that these are the right servers. ' if unidentified
+          {{ 'WARNING: these servers come from ' ~ old_clusters | length ~ ' different MinIO clusters. ' if old_clusters | length > 1
+          }}{{ 'WARNING: no cluster ID on ' ~ unidentified | join(', ') ~ ', so check that these are the right servers. ' if unidentified
           }}Type the cluster name ({{ minio_cluster_name }}) to continue
       register: destroy_answer
       run_once: true
@@ -63,6 +68,7 @@
         quiet: true
       run_once: true
   vars:
+    old_clusters: "{{ ansible_play_hosts | map('extract', hostvars, 'existing_volumes') | reject('equalto', '') | unique | list }}"
     unidentified: "{{ ansible_play_hosts | map('extract', hostvars) | selectattr('cluster_unidentified') | map(attribute='inventory_hostname') | list }}"
 
 - name: Destroy cluster
@@ -102,6 +108,17 @@
         special_time: reboot
         state: absent
       when: minio_manage_disks
+
+    - name: Look for installed MinIO packages
+      ansible.builtin.command:
+        argv: [rpm, -qa, minio, aistor]
+      register: minio_packages
+      changed_when: false
+
+    - name: Uninstall MinIO packages
+      ansible.builtin.command:
+        argv: [rpm, -e, --noscripts, "{{ item }}"]
+      loop: "{{ minio_packages.stdout_lines }}"
 
     - name: Remove MinIO and node_exporter files
       ansible.builtin.file:

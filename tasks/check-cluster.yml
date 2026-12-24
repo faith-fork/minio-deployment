@@ -9,7 +9,6 @@
     - "{{ cluster_id_file }}"
     - /etc/default/minio
     - /etc/systemd/system/minio.service
-    - /usr/lib/systemd/system/minio.service
   register: cluster_files
 
 - name: Read the cluster ID file
@@ -23,7 +22,7 @@
     cluster_mark: "{{ (cluster_id_content.content | b64decode | from_json) if cluster_files.results[0].stat.exists else {} }}"
     cluster_unidentified: >-
       {{ not cluster_files.results[0].stat.exists and
-         (found_drives | length > 0 or cluster_files.results[1:] | selectattr('stat.exists') | list | length > 0) }}
+         (found_drives | length > 0 or minio_state == 'active' or cluster_files.results[1:] | selectattr('stat.exists') | list | length > 0) }}
 
 - name: Stop if this server belongs to another cluster
   ansible.builtin.assert:
@@ -51,6 +50,21 @@
       {{ ((ansible_play_hosts | map('extract', hostvars, 'cluster_mark') | list) + [cluster_record])
          | selectattr('id', 'defined') | map(attribute='id') | unique | list }}
   run_once: true
+
+# The aliases are <cluster>-pool<n>-node<m>, see minio_pools
+- name: Stop if this server is part of a cluster with servers outside this inventory
+  ansible.builtin.assert:
+    that: outside | length == 0 or minio_ignore_outside_servers | default(false) | bool
+    fail_msg: >-
+      {{ inventory_hostname }} is part of an existing MinIO cluster that also contains
+      {{ outside | join(', ') }}, not in this inventory. Destroying or redeploying this server would damage
+      that cluster. Add those servers to the inventory, or remove this one.
+      Existing MINIO_VOLUMES={{ existing_volumes }}. Nothing was changed.
+    quiet: true
+  vars:
+    outside: >-
+      {{ existing_volumes | minio_outside_hosts(groups, hostvars)
+         | reject('match', '^' ~ minio_cluster_name ~ '-pool[0-9]+-node[0-9]+$') | list }}
 
 - name: Warn about MinIO servers without a cluster ID
   ansible.builtin.debug:

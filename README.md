@@ -9,20 +9,58 @@ Ansible for a distributed MinIO cluster with systemd on RHEL-family 8/9 x86_64 s
 ## Use
 
 ```bash
-# 1. Once: build minio and mc (needs Go 1.24+ and 3 GB free)
+# 1. Once: build minio and mc (needs Go 1.24+ and 3 GB free). mc is always needed;
+#    for MinIO itself, deploy also accepts an RPM
 scripts/build-binaries.sh
 
 # 2. List your servers, then review inventories/lab/group_vars/all.yml
 cp inventories/lab-hosts.example.yml inventories/lab/hosts.yml
 
-# 3. Read-only checks: SSH, hostnames, disk plan, erasure layout
+# 3. Read-only checks: SSH, hostnames, disk plan, erasure layout.
+#    On servers that already run another MinIO it shows a preview
 ansible-playbook -i inventories/lab preflight.yml
 
-# 4. Deploy. Asks for passwords, and for "yes" before formatting
+# 4. Deploy. Asks where the MinIO RPM is, for passwords, and for "yes" before formatting
 ansible-playbook -i inventories/lab deploy-lab.yml
 ```
 
 Running step 4 again is safe: drives already labelled `MINIODISK<n>` are kept, not formatted.
+
+## Hostnames
+
+MinIO addresses the servers of a pool as a range, so their names should differ in one number:
+`minio01`-`minio04`, or `node01CL2`-`node04CL2`. For unrelated names, such as `alpha` and `db7`,
+set `minio_allow_mixed_hostnames: true`. The playbook then adds aliases such as
+`<cluster>-pool1-node1` to `/etc/hosts`, in alphabetical order. Do not rename servers after deployment.
+
+## Server pools
+
+Servers with different drive counts, or two hostname ranges, can form one cluster as separate pools:
+
+```yaml
+all:
+  children:
+    minio:
+      children:
+        pool1:
+          hosts:
+            node01CL2: {ansible_host: 192.0.2.11}
+            node02CL2: {ansible_host: 192.0.2.12}
+        pool2:
+          hosts:
+            node01CL3: {ansible_host: 192.0.2.21}
+            node02CL3: {ansible_host: 192.0.2.22}
+```
+
+Drive counts are chosen automatically for each pool, see [Disks](#disks). To set them yourself:
+
+```bash
+echo 'minio_drives_per_node: 16' > inventories/lab/group_vars/pool1.yml
+echo 'minio_drives_per_node: 20' > inventories/lab/group_vars/pool2.yml
+```
+
+All servers in one pool use the same number of drives; any extra ones stay spare. Each pool must
+keep its own quorum: if one pool is down, the cluster is down. The first pool sets the parity.
 
 ## Several clusters
 
@@ -48,13 +86,16 @@ ansible-playbook -i inventories/lab deploy-lab.yml
 ```
 
 Destroy lists every disk it will wipe and asks you to type the cluster name. It only wipes whole disks
-labelled `MINIODISK<n>`; spares and other disks are left alone. It removes MinIO, `mc`,
+labelled `MINIODISK<n>`, or holding the paths in the server's current `MINIO_VOLUMES`; other disks are
+left alone. It stops if `MINIO_VOLUMES` names servers that are not in the inventory. It removes MinIO, `mc`,
 node_exporter and their settings. It keeps the host setup: admin user, `/etc/hosts`, sysctl, SSH
 ports, SELinux and firewalld state. All nodes must be reachable.
 
 ## Disks
 
-Set `minio_drives_per_node`; remaining disks are listed as spares and left alone. The plan never
+By default (`minio_drives_per_node: auto`) each pool uses the drive count that gives the most usable
+space on its smallest server; on a tie it uses fewer drives. For example, 4 servers with 18 drives
+use 16 and keep 2 spare. The count is saved on the servers at deployment and never recalculated. The plan never
 selects a disk that is mounted, partitioned, or part of LVM/RAID. A disk holding old data is
 refused unless `minio_wipe_disks: true`. Use `minio_exclude_disks` to protect specific disks.
 
@@ -69,7 +110,19 @@ refused unless `minio_wipe_disks: true`. Use `minio_exclude_disks` to protect sp
 Choose nodes and drives before the first deployment. MinIO cannot change them afterwards; it
 grows by adding a server pool, which this playbook does not do.
 
+Disks of a different size are listed first. If larger ones would give the cluster more space, the
+playbook shows both layouts and asks whether to use them. MinIO fills them only to about the size of
+the other drives. To answer in advance, set `minio_allow_larger_disks` to `true` or `false`.
+
 ## Notes
+
+- Deploy asks whether the MinIO RPM is already on the Ansible machine (give its path) or must be
+  downloaded (give a link), then installs it on every server. The build from step 1 can be used instead.
+  To answer in advance: `-e minio_package=/path/minio.rpm`, a link, or `built`. MinIO no longer offers
+  community RPMs for download, and AIStor RPMs are refused. The RPM's signature is not checked, so use a
+  source you trust.
+- If a broken package repo stops an install, the playbook asks which repos to ignore and tries again.
+  To answer in advance: `-e minio_ignore_repos=name1,name2`. The servers' repo files are not changed.
 
 - Passwords are prompted for and not stored on this machine. Enter the same MinIO password on
   later runs: a different one changes it and restarts the cluster.

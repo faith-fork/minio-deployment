@@ -1,0 +1,21 @@
+NOTICE: some disks have a different size from the other drives.
+{% for h in irregular_hosts %}
+{% for d in hostvars[h].disk_probe.irregular %}
+  {{ h }}: {{ d.path }} is {{ d.size_h }}, the other drives are {{ '%.1f GiB' % (hostvars[h].disk_probe.drive_size / 1073741824) }}{{ '' if d.larger else ' - smaller, cannot be used' }}
+{% endfor %}
+{% endfor %}
+{% if larger_choice.offer %}
+Without the larger disks:
+{% for l in larger_choice.without %}
+  {{ l }}
+{% endfor %}
+With the larger disks, each filled only to about the size of the other drives:
+{% for l in larger_choice.with %}
+  {{ l }}
+{% endfor %}
+The number of drives cannot be changed after deployment.
+{% elif larger_choice.needed %}
+The drive count saved on these servers needs the larger disks, so they are used.
+{% else %}
+They are not needed: using them would not add space to this cluster.
+{% endif %}

@@ -14,12 +14,14 @@
     marker: "# {mark} MINIO CLUSTER (Ansible)"
     block: |
       {% for h in groups['minio'] %}
-      {{ hostvars[h].ansible_host }}  {{ h }}
+      {{ hostvars[h].ansible_host }}  {{ h }} {{ node_aliases[h] | default('') }}
       {% endfor %}
     unsafe_writes: "{{ hosts_unsafe_writes | default(false) }}"
+  vars:
+    node_aliases: "{{ minio_pools.aliases }}"
 
 - name: Look up every node name
-  ansible.builtin.command: "getent ahostsv4 {{ item }}"
+  ansible.builtin.command: "getent ahostsv4 {{ minio_pools.aliases[item] | default(item) }}"
   loop: "{{ groups['minio'] }}"
   register: resolved
   changed_when: false

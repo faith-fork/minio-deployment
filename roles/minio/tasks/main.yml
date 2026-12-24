@@ -35,11 +35,9 @@
     mode: "0750"
 
 - name: Install MinIO server
-  ansible.builtin.copy:
-    src: "{{ artifacts_dir }}/bin/minio"
-    dest: /usr/local/bin/minio
-    mode: "0755"
-  notify: Restart minio
+  ansible.builtin.import_tasks: install.yml
+  vars:
+    source: "{{ hostvars['localhost'].minio_source }}"
 
 - name: Install mc client
   ansible.builtin.copy:

@@ -1,0 +1,14 @@
+{% set all = ansible_play_hosts | map('extract', hostvars) | list %}
+{% set preview = all | selectattr('disk_plan.preview', 'defined') | selectattr('disk_plan.preview') | map(attribute='inventory_hostname') | list %}
+{% set old = all | selectattr('cluster_unidentified') | map(attribute='inventory_hostname') | list %}
+{% if preview %}
+ALL CHECKS PASSED. Nothing was changed.
+PREVIEW ONLY: an existing MinIO uses the disks on {{ preview | join(', ') }}.
+The plan above shows a new installation after that cluster is destroyed.
+deploy-lab.yml refuses to run until then. destroy-lab.yml PERMANENTLY deletes the existing data.
+{% elif old %}
+ALL CHECKS PASSED. Nothing was changed.
+MinIO is already on {{ old | join(', ') }}. deploy-lab.yml asks before taking it over and keeps its labelled drives.
+{% else %}
+ALL CHECKS PASSED. Nothing was changed. Ready for deploy-lab.yml.
+{% endif %}

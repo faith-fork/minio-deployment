@@ -3,12 +3,15 @@
 minio_cluster_name: lab
 
 # ---- Usual settings -------------------------------------------------------
-minio_drives_per_node: 16        # drives MinIO uses per server; the rest stay spare
+# Drives MinIO uses on each server; the rest stay spare. auto picks the count with the
+# most usable space for each pool and keeps it. To set it yourself, write a number here,
+# or one per pool in group_vars/pool1.yml, group_vars/pool2.yml
+minio_drives_per_node: auto
 minio_exclude_disks: []          # never touch these, e.g. ["/dev/sdb"]
 minio_wipe_disks: false          # true: also use unmounted disks holding old data (mkfs.xfs -f)
 
 minio_root_user: minio
-admin_user: vcslabadmin
+admin_user: vcslabadmin          # suggested name; deploy asks for it
 
 minio_tls_enabled: false         # true: https, with a lab CA generated on this machine
 minio_tls_extra_sans: []         # e.g. ["DNS:s3.lab.local", "IP:192.0.2.10"]
@@ -36,7 +39,7 @@ cluster_id_file: /etc/minio-cluster.json                      # on every server
 cluster_record_file: "{{ cluster_artifacts_dir }}/cluster.json"   # on this machine
 cluster_record: "{{ (lookup('file', cluster_record_file) | from_json) if cluster_record_file is exists else {} }}"
 minio_scheme: "{{ 'https' if minio_tls_enabled | bool else 'http' }}"
-minio_layout_info: "{{ groups['minio'] | length | minio_layout(minio_drives_per_node) }}"
+minio_pools: "{{ groups | minio_pools(hostvars, minio_cluster_name, minio_allow_mixed_hostnames | default(false)) }}"
 minio_volumes: >-
-  {{ minio_scheme }}://{{ groups['minio'] | minio_host_pattern }}:{{ minio_api_port
-  }}{{ minio_mount_prefix }}{1...{{ minio_drives_per_node }}}/minio
+  {% for p in minio_pools.pools %}{{ ' ' if not loop.first }}{{ minio_scheme }}://{{ p.pattern }}:{{ minio_api_port
+  }}{{ minio_mount_prefix }}{1...{{ p.drives }}}/minio{% endfor %}

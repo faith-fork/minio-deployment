@@ -7,20 +7,9 @@
 - name: Check nodes and plan disks
   hosts: minio
   any_errors_fatal: true
+  vars:
+    irregular_hosts: "{{ ansible_play_hosts | map('extract', hostvars) | selectattr('disk_probe.irregular', 'defined') | rejectattr('disk_probe.irregular', 'equalto', []) | map(attribute='inventory_hostname') | list }}"
   tasks:
-    - name: Check cluster settings
-      ansible.builtin.assert:
-        that:
-          - groups['minio'] | length >= minio_min_nodes
-          - minio_drives_per_node | int >= 1
-          - minio_volumes | length > 0
-          - groups['minio'] | map('extract', hostvars, 'ansible_host') | unique | length == groups['minio'] | length
-        fail_msg: >-
-          Need at least {{ minio_min_nodes }} nodes, each with its own ansible_host IP,
-          and at least 1 drive per node.
-        quiet: true
-      run_once: true
-
     - name: Check that this is the expected server
       ansible.builtin.import_tasks: tasks/check-node.yml
 
@@ -35,6 +24,110 @@
         msg: "WARNING: clock on {{ inventory_hostname }} is not NTP synchronised. MinIO needs node clocks to agree."
       when: ntp_sync.stdout | default('') | trim != 'yes'
 
+    - name: Read the settings of an existing MinIO
+      ansible.builtin.import_tasks: tasks/read-volumes.yml
+
+    - name: Look at the disks (read-only)
+      minio_disk_plan:
+        drives: 999
+        label_prefix: "{{ minio_label_prefix }}"
+        mount_prefix: "{{ minio_mount_prefix }}"
+        wipe: "{{ minio_wipe_disks }}"
+        exclude: "{{ minio_exclude_disks }}"
+        data_paths: "{{ (existing_volumes | minio_volume_info).paths }}"
+        assume_wiped: "{{ not (deploying | default(false) | bool) }}"
+      register: disk_probe
+      when: minio_manage_disks
+
+    - name: Check which cluster this server belongs to
+      ansible.builtin.import_tasks: tasks/check-cluster.yml
+      vars:
+        found_drives: "{{ disk_probe.drives | default([]) | selectattr('action', 'equalto', 'keep') | list }}"
+
+    - name: Show usable drives on each server
+      ansible.builtin.debug:
+        msg: "{{ lookup('template', 'templates/usable-drives.j2').splitlines() }}"
+      when: minio_manage_disks
+
+    - name: Compare layouts with and without odd-sized disks
+      ansible.builtin.set_fact:
+        larger_choice: "{{ groups | minio_larger_choice(hostvars) }}"
+
+    - name: Show odd-sized disks
+      ansible.builtin.debug:
+        msg: "{{ lookup('template', 'templates/irregular-disks.j2').splitlines() }}"
+      when: irregular_hosts | length > 0
+      run_once: true
+
+    # Skipped when minio_allow_larger_disks is set to true or false
+    - name: Ask about the larger disks
+      ansible.builtin.pause:
+        prompt: >-
+          Use the larger disks listed above? Each one holds only about as much as the smaller drives.
+          Type use to include them, skip to leave them out, or press Enter to stop
+      register: larger_answer
+      run_once: true
+      when:
+        - larger_choice.offer
+        - minio_allow_larger_disks is not defined
+
+    - name: Stop if there was no decision about the larger disks
+      ansible.builtin.assert:
+        that: larger_answer.user_input | trim in ['use', 'skip']
+        fail_msg: >-
+          Stopped. Nothing was changed. Replace the odd-sized disks and run again, or set
+          minio_allow_larger_disks to true or false in group_vars/all.yml.
+        quiet: true
+      run_once: true
+      when: larger_answer is not skipped
+
+    - name: Note the decision
+      ansible.builtin.set_fact:
+        use_larger_disks: "{{ (minio_allow_larger_disks | default(larger_choice.needed or (larger_answer.user_input | default('')) | trim == 'use')) | bool }}"
+
+    - name: Choose the number of drives per server
+      ansible.builtin.set_fact:
+        drive_choice: "{{ groups | minio_resolve_drives(hostvars, use_larger_disks) }}"
+
+    - name: Stop if the number of drives cannot be chosen
+      ansible.builtin.assert:
+        that: drive_choice.problems | length == 0
+        fail_msg: >-
+          {{ drive_choice.problems | join(' ') }} Nothing was changed.
+          {{ 'An existing MinIO is still using the disks on ' ~ old | join(', ') ~ '. To replace it, run destroy-lab.yml'
+             ~ ' first. That PERMANENTLY deletes its data.' if old else '' }}
+        quiet: true
+      vars:
+        old: "{{ ansible_play_hosts | map('extract', hostvars) | selectattr('cluster_unidentified') | map(attribute='inventory_hostname') | list }}"
+      run_once: true
+
+    - name: Use that number for the rest of this run
+      ansible.builtin.set_fact:
+        minio_drives_per_node: "{{ drive_choice.hosts[inventory_hostname].drives | int }}"
+
+    - name: Check hostnames and pools
+      ansible.builtin.assert:
+        that: minio_pools.problems | length == 0
+        fail_msg: >-
+          {{ minio_pools.problems | join(' ') }}
+          If the only problem is mixed hostnames within one pool, set minio_allow_mixed_hostnames: true
+          in group_vars/all.yml. Nothing was changed.
+        quiet: true
+      run_once: true
+
+    - name: Check cluster settings
+      ansible.builtin.assert:
+        that:
+          - groups['minio'] | length >= minio_min_nodes
+          - minio_drives_per_node | int >= 1
+          - minio_volumes | length > 0
+          - groups['minio'] | map('extract', hostvars, 'ansible_host') | unique | length == groups['minio'] | length
+        fail_msg: >-
+          Need at least {{ minio_min_nodes }} nodes, each with its own ansible_host IP,
+          and at least 1 drive per node.
+        quiet: true
+      run_once: true
+
     - name: Plan disks (read-only)
       minio_disk_plan:
         drives: "{{ minio_drives_per_node }}"
@@ -42,32 +135,30 @@
         mount_prefix: "{{ minio_mount_prefix }}"
         wipe: "{{ minio_wipe_disks }}"
         exclude: "{{ minio_exclude_disks }}"
+        data_paths: "{{ (existing_volumes | minio_volume_info).paths }}"
+        allow_larger: "{{ use_larger_disks }}"
+        assume_wiped: "{{ not (deploying | default(false) | bool) }}"
       register: disk_plan
       when: minio_manage_disks
-
-    - name: Check which cluster this server belongs to
-      ansible.builtin.import_tasks: tasks/check-cluster.yml
-      vars:
-        found_drives: "{{ disk_plan.drives | default([]) | selectattr('action', 'equalto', 'keep') | list }}"
 
     - name: Show disk plan
       ansible.builtin.debug:
         msg: "{{ lookup('template', 'templates/disk-plan.j2').splitlines() }}"
       when: minio_manage_disks
 
-    - name: Show expected erasure layout
+    - name: Show expected layout
       ansible.builtin.debug:
-        msg:
-          - "Cluster: {{ minio_cluster_name }}"
-          - "{{ groups['minio'] | length }} nodes x {{ minio_drives_per_node }} drives = {{ minio_layout_info.total_drives }} drives"
-          - "{{ minio_layout_info.sets }} erasure set(s) of {{ minio_layout_info.set_size }} drives, EC:{{ minio_layout_info.parity }}, {{ minio_layout_info.usable_pct }}% usable"
-          - "Nodes that can be down: {{ minio_layout_info.nodes_down_read }} for reads, {{ minio_layout_info.nodes_down_write }} for writes"
-          - "MINIO_VOLUMES={{ minio_volumes }}"
+        msg: "{{ lookup('template', 'templates/layout.j2').splitlines() }}"
       run_once: true
 
     - name: Stop if the disk plan has problems
       ansible.builtin.assert:
         that: disk_plan.errors | length == 0
-        fail_msg: "{{ disk_plan.errors }} - see the disk plan above. No disk was changed."
+        fail_msg: "{{ disk_plan.errors }} - see the plan above. If only larger disks are left, set minio_allow_larger_disks: true. No disk was changed."
         quiet: true
       when: minio_manage_disks
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ lookup('template', 'templates/preflight-result.j2').splitlines() }}"
+      run_once: true

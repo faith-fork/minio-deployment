@@ -1,0 +1,11 @@
+Cluster: {{ minio_cluster_name }}
+{% for p in minio_pools.pools %}
+{{ p.name }}: {{ p.hosts | length }} nodes x {{ p.drives }} drives = {{ p.layout.total_drives }} drives
+  drives per node: {{ drive_choice.hosts[p.hosts[0]].source }}
+  {{ p.layout.sets }} erasure set(s) of {{ p.layout.set_size }} drives, EC:{{ p.layout.parity }}, {{ p.layout.usable_pct }}% usable
+  nodes that can be down in this pool: {{ p.layout.nodes_down_read }} for reads, {{ p.layout.nodes_down_write }} for writes
+{% endfor %}
+MINIO_VOLUMES={{ minio_volumes }}
+{% for h, a in minio_pools.aliases.items() %}
+alias: {{ h }} = {{ a }}
+{% endfor %}

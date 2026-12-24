@@ -1,0 +1,7 @@
+{{ inventory_hostname }}: {{ disk_probe.usable }} usable drives{{ ' once the existing MinIO is destroyed (service now: ' ~ minio_state ~ ')' if disk_probe.preview | default(false) else '' }}
+{% for d in disk_probe.not_used %}
+not usable: {{ d.path }} {{ d.size_h }}{{ ' label ' ~ d.label if d.label | default('') else '' }}: {{ d.reason }}
+{% endfor %}
+{% for e in disk_probe.errors if not e.startswith('need ') %}
+problem: {{ e }}
+{% endfor %}

@@ -2,55 +2,115 @@
 # ansible-playbook -i inventories/lab deploy-lab.yml
 - name: Preflight
   ansible.builtin.import_playbook: preflight.yml
+  vars:
+    deploying: true      # plan with the real disk state, no preview
+
+- name: Choose the MinIO package
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Choose where MinIO comes from
+      ansible.builtin.include_tasks: tasks/choose-minio.yml
+
+    - name: Show the choice
+      ansible.builtin.debug:
+        msg:
+          - "MinIO to install: {{ minio_source.package }}"
+          - "From: {{ minio_source.file }}"
+          - "SHA256 of the minio program: {{ minio_source.sha256 }}"
 
 - name: Confirm changes and collect passwords
   hosts: minio
   gather_facts: false
   any_errors_fatal: true
-  vars_prompt:
-    - name: minio_root_password
-      prompt: "MinIO root password (8+ characters)"
-      private: true
-      confirm: true
-    - name: admin_password
-      prompt: "Password for the local admin user (used only when creating it)"
-      private: true
-      confirm: true
   vars:
     unidentified: "{{ ansible_play_hosts | map('extract', hostvars) | selectattr('cluster_unidentified') | map(attribute='inventory_hostname') | list }}"
   tasks:
-    - name: Check passwords
+    # Skipped when the password is given as an extra variable, for example from Ansible Vault
+    - name: Ask for the MinIO root password
+      ansible.builtin.pause:
+        prompt: "{{ item }}"
+        echo: false
+      loop:
+        - "Password for the MinIO root user '{{ minio_root_user }}' (8+ characters)"
+        - "Confirm password for the MinIO root user '{{ minio_root_user }}'"
+      register: root_pw
+      no_log: true
+      run_once: true
+      when: minio_root_password is not defined
+
+    - name: Ask for the local admin user name
+      ansible.builtin.pause:
+        prompt: >-
+          Name of the local Linux user to create on every server, with sudo rights
+          (press Enter for '{{ admin_user }}')
+      register: admin_name
+      run_once: true
+      when: admin_password is not defined
+
+    - name: Use that name
+      ansible.builtin.set_fact:
+        admin_user: "{{ (admin_name.user_input | default('') | trim) or admin_user }}"
+
+    - name: Check the user name
       ansible.builtin.assert:
         that:
-          - minio_root_password | length >= 8
-          - admin_password | length >= 1
-          - "\"'\" not in minio_root_password"
-          - minio_root_user | length >= 3
+          - admin_user is match('^[a-z_][a-z0-9_-]{0,31}$')
+          - admin_user not in ['root', 'minio-user', 'node_exporter']
         fail_msg: >-
-          The MinIO password needs 8+ characters and no single quote, the MinIO user 3+ characters,
-          and the admin password cannot be empty.
+          "{{ admin_user }}" cannot be used. Use lowercase letters, digits, - and _, starting with a letter,
+          and not root, minio-user or node_exporter. No server was changed. Run the playbook again.
         quiet: true
       run_once: true
-      no_log: "{{ hide_secrets | default(true) }}"
+
+    - name: Ask for the local admin password
+      ansible.builtin.pause:
+        prompt: "{{ item }}"
+        echo: false
+      loop:
+        - "Password for the local Linux user '{{ admin_user }}' (used only if the user does not exist yet)"
+        - "Confirm password for the local Linux user '{{ admin_user }}'"
+      register: admin_pw
+      no_log: true
+      run_once: true
+      when: admin_password is not defined
 
     - name: Keep passwords for this run
       ansible.builtin.set_fact:
-        minio_root_password: "{{ minio_root_password }}"
-        admin_password: "{{ admin_password }}"
+        minio_root_password: "{{ minio_root_password | default(root_pw.results[0].user_input | default('')) }}"
+        admin_password: "{{ admin_password | default(admin_pw.results[0].user_input | default('')) }}"
       no_log: true
 
-    - name: Check that the binaries are built
+    # Reports the reason without showing any password
+    - name: Check passwords
+      ansible.builtin.assert:
+        that: pw_problems | length == 0
+        fail_msg: "{{ pw_problems | join(' ') }} No server was changed. Run the playbook again."
+        quiet: true
+      vars:
+        pw_problems: >-
+          {{ (['The two MinIO passwords are not the same.'] if root_pw.results | default([]) | map(attribute='user_input', default='') | unique | length > 1 else [])
+             + (['The two passwords for ' ~ admin_user ~ ' are not the same.'] if admin_pw.results | default([]) | map(attribute='user_input', default='') | unique | length > 1 else [])
+             + (['The MinIO password needs 8 or more characters.'] if minio_root_password | length < 8 else [])
+             + (["The MinIO password cannot contain a single quote."] if "'" in minio_root_password else [])
+             + (['The MinIO user name needs 3 or more characters.'] if minio_root_user | length < 3 else [])
+             + (['The password for ' ~ admin_user ~ ' cannot be empty.'] if admin_password | length < 1 else []) }}
+      run_once: true
+
+    - name: Look for the mc client
       ansible.builtin.stat:
-        path: "{{ artifacts_dir }}/bin/{{ item }}"
-      loop: [minio, mc]
-      register: binaries
+        path: "{{ artifacts_dir }}/bin/mc"
+      register: mc_file
       delegate_to: localhost
       run_once: true
 
-    - name: Stop if a binary is missing
+    - name: Stop if mc is missing
       ansible.builtin.assert:
-        that: binaries.results | rejectattr('stat.exists') | list | length == 0
-        fail_msg: "Run scripts/build-binaries.sh first. It builds minio and mc into {{ artifacts_dir }}/bin."
+        that: mc_file.stat.exists
+        fail_msg: >-
+          The mc client, used to test the cluster, is not in {{ artifacts_dir }}/bin. The MinIO RPM does not
+          include it. Run scripts/build-binaries.sh to build it. No server was changed.
         quiet: true
       run_once: true
 
@@ -140,7 +200,7 @@
     - name: Record the cluster on each server
       ansible.builtin.copy:
         dest: "{{ cluster_id_file }}"
-        content: "{{ {'name': minio_cluster_name, 'id': cluster_id} | to_nice_json }}\n"
+        content: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'drives': minio_drives_per_node | int} | to_nice_json }}\n"
         mode: "0644"
 
 - name: Configure nodes

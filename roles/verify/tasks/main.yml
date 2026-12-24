@@ -20,10 +20,14 @@
     CA_FILE: "{{ '/opt/minio/certs/CAs/ca.crt' if minio_tls_enabled | bool else '' }}"
     MINIO_USER: "{{ minio_root_user }}"
     MINIO_PASS: "{{ minio_root_password }}"
-    EXPECT_DRIVES: "{{ minio_layout_info.total_drives }}"
-    EXPECT_SET_SIZE: "{{ minio_layout_info.set_size }}"
-    EXPECT_PARITY: "{{ minio_layout_info.parity }}"
+    EXPECT_DRIVES: "{{ minio_pools.pools | map(attribute='layout.total_drives') | sum }}"
+    EXPECT_SET_SIZES: "{{ minio_pools.pools | map(attribute='layout.set_size') | join(',') }}"
+    EXPECT_PARITY: "{{ minio_pools.pools[0].layout.parity }}"
   register: smoke
+  # After a restart the nodes need a few seconds to reconnect to each other's drives
+  until: smoke is succeeded
+  retries: 6
+  delay: 5
   changed_when: false
   run_once: true
   no_log: "{{ hide_secrets | default(true) }}"

@@ -1,0 +1,138 @@
+---
+# Runs on the Ansible machine. Decides which MinIO goes to the servers, checks it, and sets
+# minio_source: {kind: rpm|built, file, package, sha256}. sha256 is that of the minio program.
+# minio_package (a path, a link or "built") answers in advance.
+- name: Look for a MinIO built from source
+  ansible.builtin.stat:
+    path: "{{ artifacts_dir }}/bin/minio"
+    checksum_algorithm: sha256
+    follow: true
+  register: built_minio
+
+- name: Ask whether the MinIO RPM is already downloaded
+  ansible.builtin.pause:
+    prompt: |-
+      Is the MinIO RPM already downloaded on this Ansible machine?
+        yes   - you give its path here
+        no    - you give a link and this machine downloads it (needs internet access)
+      {{ '  built - use the MinIO built from source in ' ~ artifacts_dir ~ '/bin' if built_minio.stat.exists else '' }}
+      Type yes{{ ', no or built' if built_minio.stat.exists else ' or no' }}, or press Enter to stop
+  register: rpm_answer
+  when: minio_package is not defined
+
+- name: Ask for the path or the link
+  ansible.builtin.pause:
+    prompt: "{{ 'Full path of the MinIO RPM on this machine' if have == 'yes' else 'Link to the MinIO RPM (http:// or https://)' }}"
+  register: where_answer
+  when:
+    - minio_package is not defined
+    - have in ['yes', 'no']
+  vars: &have
+    have: "{{ rpm_answer.user_input | default('') | trim | lower }}"
+
+- name: Stop if there was no answer
+  ansible.builtin.assert:
+    that: minio_package is defined or have != ''
+    fail_msg: Stopped. No server was changed.
+    quiet: true
+  vars: *have
+
+- name: Note the answer
+  ansible.builtin.set_fact:
+    pick: "{{ (minio_package if minio_package is defined else (where_answer.user_input | default('') if have in ['yes', 'no'] else have)) | string | trim }}"
+    pick_kind: "{{ ('built' if minio_package == 'built' else 'link' if minio_package is match('https?://') else 'path')
+                   if minio_package is defined else {'yes': 'path', 'no': 'link', 'built': 'built'}[have] | default('unknown') }}"
+  vars: *have
+
+- name: Create the download folder
+  ansible.builtin.file:
+    path: "{{ artifacts_dir }}/packages"
+    state: directory
+    mode: "0755"
+  when: pick_kind == 'link'
+
+- name: Download the RPM
+  ansible.builtin.get_url:
+    url: "{{ pick }}"
+    dest: "{{ artifacts_dir }}/packages/minio-download.rpm"
+    force: true
+    timeout: 30
+    mode: "0644"
+  register: rpm_download
+  ignore_errors: true
+  when:
+    - pick_kind == 'link'
+    - pick is match('https?://')
+
+- name: Look at the RPM file
+  ansible.builtin.stat:
+    path: "{{ rpm_file }}"
+    follow: true
+  register: rpm_stat
+  when: pick_kind in ['path', 'link']
+  vars: &file
+    rpm_file: "{{ (artifacts_dir ~ '/packages/minio-download.rpm') if pick_kind == 'link' else (pick | expanduser) }}"
+
+- name: Check that the RPM is complete
+  ansible.builtin.command:
+    argv: [rpm, -K, --nosignature, "{{ rpm_file }}"]
+  register: rpm_intact
+  changed_when: false
+  failed_when: false
+  when: rpm_stat.stat.isreg | default(false)
+  vars: *file
+
+- name: Read the RPM
+  ansible.builtin.command:
+    argv: [rpm, -qp, --nosignature, --qf, "%{NAME} %{ARCH} %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n", --dump, "{{ rpm_file }}"]
+  register: rpm_info
+  changed_when: false
+  failed_when: false
+  when: rpm_stat.stat.isreg | default(false)
+  vars: *file
+
+- name: Check the choice
+  ansible.builtin.set_fact:
+    pick_problem: >-
+      {%- if pick_kind == 'unknown' -%}
+      "{{ pick }}" is not one of the answers.
+      {%- elif pick_kind == 'built' -%}
+      {{ '' if built_minio.stat.exists else 'There is no built MinIO in ' ~ artifacts_dir ~ '/bin. Run scripts/build-binaries.sh first.' }}
+      {%- elif pick_kind == 'link' and pick is not match('https?://') -%}
+      "{{ pick }}" is not a link that starts with http:// or https://.
+      {%- elif pick_kind == 'link' and rpm_download is failed -%}
+      The download failed: {{ rpm_download.msg | default('unknown error') }}{{ ' (HTTP ' ~ rpm_download.status_code ~ ')' if rpm_download.status_code | default(0) | int > 0 else '' }}. Check the link and that this machine has internet access.
+      {%- elif not (rpm_stat.stat.isreg | default(false)) -%}
+      There is no file at "{{ pick }}" on this machine.
+      {%- elif rpm_intact.rc != 0 or rpm_info.rc != 0 -%}
+      That file is not a complete RPM package.
+      {%- elif 'aistor' in info[0] -%}
+      This is {{ info[2] }}, the licensed AIStor edition. This playbook installs only the open source community edition.
+      {%- elif program == [] -%}
+      {{ info[2] }} does not contain /usr/local/bin/minio, so it is not a MinIO server package.
+      {%- elif info[1] != 'x86_64' -%}
+      {{ info[2] }} is for {{ info[1] }}, and the servers are x86_64.
+      {%- endif -%}
+    minio_source: "{{ {'kind': 'built', 'file': artifacts_dir ~ '/bin/minio', 'package': 'built from source', 'sha256': built_minio.stat.checksum | default('')}
+                      if pick_kind == 'built' else
+                      {'kind': 'rpm', 'file': rpm_file, 'package': info[2] | default(''), 'sha256': (program | first | default('')).split(' ')[3] | default('')} }}"
+  vars:
+    <<: *file
+    info: "{{ (rpm_info.stdout_lines | default([]) | first | default('')).split(' ') }}"
+    program: "{{ rpm_info.stdout_lines | default([]) | select('match', '/usr/local/bin/minio ') | list }}"
+
+- name: Stop if minio_package cannot be used
+  ansible.builtin.assert:
+    that: pick_problem == ''
+    fail_msg: "{{ pick_problem }} No server was changed. Correct minio_package and run again."
+    quiet: true
+  when: minio_package is defined
+
+- name: Show why the choice cannot be used
+  ansible.builtin.debug:
+    msg: "{{ pick_problem }} Please choose again."
+  when: pick_problem != ''
+
+- name: Ask again
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/choose-minio.yml"
+  when: pick_problem != ''

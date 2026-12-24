@@ -1,3 +1,4 @@
+MINIO_VOLUMES={{ existing_volumes or 'none' }}
 {% for d in destroy_plan.drives %}
 WIPE   {{ d.path }} {{ d.size_h }} {{ d.serial }} {{ d.label }} {{ d.mount }}
 {% else %}

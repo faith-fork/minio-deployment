@@ -1,0 +1,66 @@
+---
+- name: Look for installed MinIO packages
+  ansible.builtin.command:
+    argv: [rpm, -qa, --qf, "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n", minio, aistor]
+  register: minio_packages
+  changed_when: false
+
+- name: Look at the installed MinIO program
+  ansible.builtin.stat:
+    path: /usr/local/bin/minio
+    checksum_algorithm: sha256
+  register: installed_minio
+
+# Only RPM's records change, so a running MinIO is not disturbed. Without this, a later
+# update or removal of the old package would replace or delete the new program.
+- name: Forget MinIO packages that no longer match the program
+  ansible.builtin.command:
+    argv: [rpm, -e, --justdb, --noscripts, "{{ item }}"]
+  loop: "{{ minio_packages.stdout_lines }}"
+  when: not (source.kind == 'rpm' and item == source.package and installed_minio.stat.checksum | default('') == source.sha256)
+
+- name: Install the MinIO RPM
+  when:
+    - source.kind == 'rpm'
+    - source.package not in minio_packages.stdout_lines or installed_minio.stat.checksum | default('') != source.sha256
+  block:
+    - name: Copy the RPM to the server
+      ansible.builtin.copy:
+        src: "{{ source.file }}"
+        dest: /var/tmp/minio-server.rpm
+        mode: "0644"
+
+    # A local file, so no repo is needed. Its contents were checked on the Ansible machine
+    - name: Install the RPM
+      ansible.builtin.dnf:
+        name: /var/tmp/minio-server.rpm
+        state: present
+        disablerepo: "*"
+        disable_gpg_check: true
+        allow_downgrade: true
+      notify: Restart minio
+
+    - name: Remove the copied RPM
+      ansible.builtin.file:
+        path: /var/tmp/minio-server.rpm
+        state: absent
+
+- name: Install the MinIO built from source
+  ansible.builtin.copy:
+    src: "{{ source.file }}"
+    dest: /usr/local/bin/minio
+    mode: "0755"
+  when: source.kind == 'built'
+  notify: Restart minio
+
+- name: Read the installed program again
+  ansible.builtin.stat:
+    path: /usr/local/bin/minio
+    checksum_algorithm: sha256
+  register: installed_minio
+
+- name: Check that the chosen MinIO is installed
+  ansible.builtin.assert:
+    that: installed_minio.stat.checksum | default('') == source.sha256
+    fail_msg: /usr/local/bin/minio is not the program from {{ source.package }}.
+    quiet: true

@@ -16,14 +16,14 @@ info = json.load(open(sys.argv[1]))['info']
 drives = [d for s in info['servers'] for d in s.get('drives', [])]
 online = [d for d in drives if d.get('state') == 'ok']
 backend = info['backend']
-got = (len(online), backend['totalDrivesPerSet'][0], backend['standardSCParity'])
-want = tuple(int(os.environ[k]) for k in ('EXPECT_DRIVES', 'EXPECT_SET_SIZE', 'EXPECT_PARITY'))
-print('drives online=%d, set size=%d, parity=EC:%d' % got)
+got = (len(online), ','.join(map(str, backend['totalDrivesPerSet'])), backend['standardSCParity'])
+want = (int(os.environ['EXPECT_DRIVES']), os.environ['EXPECT_SET_SIZES'], int(os.environ['EXPECT_PARITY']))
+print('drives online=%d, set size per pool=%s, parity=EC:%d' % got)
 if got != want:
-    sys.exit('expected drives=%d, set size=%d, parity=EC:%d' % want)
+    sys.exit('expected drives=%d, set size per pool=%s, parity=EC:%d' % want)
 PY
 head -c 67108864 /dev/urandom > "$work/in"
-"${mc[@]}" mb "lab/$bucket" >/dev/null
+"${mc[@]}" mb --ignore-existing "lab/$bucket" >/dev/null
 "${mc[@]}" cp "$work/in" "lab/$bucket/object" >/dev/null
 "${mc[@]}" cp "lab/$bucket/object" "$work/out" >/dev/null
 [ "$(sha256sum < "$work/in")" = "$(sha256sum < "$work/out")" ] || { echo "object read back differs" >&2; exit 1; }

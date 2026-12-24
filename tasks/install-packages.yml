@@ -1,0 +1,68 @@
+---
+# Needs packages (list). Repos are contacted only for packages that are missing.
+# If a repo is broken, asks which repos to ignore and tries again. Ignoring applies
+# only to this playbook's installs; the server's repo settings are not changed.
+- name: Look for installed packages
+  ansible.builtin.command: "rpm -q {{ item }}"
+  loop: "{{ packages }}"
+  register: rpm_query
+  changed_when: false
+  failed_when: false
+
+- name: Install missing packages
+  ansible.builtin.dnf:
+    name: "{{ missing_packages }}"
+    state: present
+    disablerepo: "{{ ignored_repos }}"
+  register: package_install
+  ignore_errors: true
+  when: missing_packages | length > 0
+  vars: &repo_vars
+    missing_packages: "{{ rpm_query.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
+    ignored_repos: "{{ (repos_to_ignore | default(minio_ignore_repos | default([]))) | join(',') if (repos_to_ignore | default(minio_ignore_repos | default([]))) is not string else (repos_to_ignore | default(minio_ignore_repos)) }}"
+
+- name: Collect package problems
+  ansible.builtin.set_fact:
+    package_failed: "{{ package_install is failed }}"
+    package_error: "{{ (package_install.msg | default('')) if package_install is failed else '' }}"
+    repos_to_ignore: "{{ ignored_repos }}"
+  vars: *repo_vars
+
+- name: Ask which package repos to ignore
+  ansible.builtin.pause:
+    prompt: |-
+      Packages could not be installed on {{ failed_hosts | join(', ') }}:
+        {{ failed_hosts | map('extract', hostvars, 'package_error') | unique | join('\n  ') }}
+      Repos that look broken: {{ broken | join(', ') or 'not clear from the message' }}
+      Ignored so far: {{ repos_to_ignore or 'none' }}
+      Type the repo names to ignore, separated by commas, to try again, or press Enter to stop
+  register: repo_answer
+  run_once: true
+  when: failed_hosts | length > 0
+  vars: &fail_vars
+    failed_hosts: "{{ ansible_play_hosts | map('extract', hostvars) | selectattr('package_failed') | map(attribute='inventory_hostname') | list }}"
+    broken: "{{ failed_hosts | map('extract', hostvars, 'package_error') | join(' ') | regex_findall(\"repo '([^']+)'\") | unique | list }}"
+
+- name: Stop if no repo was given
+  ansible.builtin.assert:
+    that: new_repos | length > 0
+    fail_msg: >-
+      Stopped because packages could not be installed. No disk was formatted in this run.
+      Fix the repo on the servers, or run again with -e minio_ignore_repos={{ broken | join(',') or 'name' }}
+    quiet: true
+  run_once: true
+  when: failed_hosts | length > 0
+  vars:
+    <<: *fail_vars
+    new_repos: "{{ (repo_answer.user_input | default('')) | regex_findall('[^,\\s]+') }}"
+
+- name: Try again without those repos
+  when: failed_hosts | length > 0
+  vars: *fail_vars
+  block:
+    - name: Remember the repos to ignore
+      ansible.builtin.set_fact:
+        repos_to_ignore: "{{ ((repos_to_ignore | regex_findall('[^,\\s]+')) + (repo_answer.user_input | regex_findall('[^,\\s]+'))) | unique | join(',') }}"
+
+    - name: Install again
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/install-packages.yml"
