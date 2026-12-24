@@ -1,13 +1,21 @@
 #!/usr/bin/python
-"""Decide which disks MinIO may use on a node. Read-only: never writes to a disk."""
+"""Decide which disks MinIO may use on a node, and format or wipe exactly those."""
 from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 DOCUMENTATION = r'''
-module: minio_disk_plan
-short_description: Plan MinIO drive assignment without changing anything
+module: minio_disk
+short_description: Plan MinIO drives, and format or wipe planned drives after checking them again
 options:
-  drives: {type: int, required: true, description: Drives MinIO will use on this node}
+  operation:
+    type: str
+    default: plan
+    choices: [plan, verify, format, wipe]
+    description:
+      - plan and verify never write to a disk.
+      - verify, format and wipe look at the disk again and fail unless it is still the one in expect.
+  expect: {type: dict, description: One entry of the plan's drives. Needed unless operation is plan}
+  drives: {type: int, default: 1, description: Drives MinIO will use on this node}
   label_prefix: {type: str, default: MINIODISK}
   mount_prefix: {type: str, default: /mnt/miniodisk}
   wipe: {type: bool, default: false, description: 'Allow unused disks that hold an old xfs, ext2, ext3 or ext4 filesystem, and nothing else'}
@@ -30,7 +38,7 @@ from ansible.module_utils.basic import AnsibleModule
 # The only contents that wipe may overwrite. Everything else is refused, known or not:
 # RAID, LVM, LUKS, ZFS, btrfs, swap, Ceph, several signatures at once, unreadable metadata.
 WIPEABLE = ('xfs', 'ext2', 'ext3', 'ext4')
-COLUMNS = 'NAME,PATH,KNAME,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINT,RO,RM,PTTYPE,SERIAL'
+COLUMNS = 'NAME,PATH,KNAME,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINT,RO,RM,PTTYPE,SERIAL,WWN,MODEL'
 
 
 def natural(name):
@@ -58,6 +66,71 @@ def contents(d):
     return sorted(found)
 
 
+def hardware_id(d):
+    return d.get('wwn') or d.get('serial') or ''
+
+
+def identity(d, fs_uuid=''):
+    """What must stay the same between the plan and writing to the disk.
+
+    diskseq: the kernel gives every attached disk a new number, so it changes even if a
+    replacement has the same name and size. Older kernels do not have it.
+    """
+    return {'wwn': d.get('wwn') or '', 'serial': d.get('serial') or '', 'model': (d.get('model') or '').strip(),
+            'size': int(d.get('size') or 0), 'diskseq': read_line('/sys/block/%s/diskseq' % d['kname']),
+            'boot_id': read_line('/proc/sys/kernel/random/boot_id'), 'fs_uuid': fs_uuid}
+
+
+def read_line(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except (IOError, OSError):
+        return ''
+
+
+def why_not(operation, expect, disks, label_prefix, mount_prefix, wipe=False, exclude=(), min_size=0):
+    """Reasons not to write to the planned disk. disks: fresh probe_disks output. Empty list: go ahead."""
+    path = expect['path']
+    same_path = [d for d in disks if d.get('path') == path]
+    if len(same_path) != 1:
+        return ['%s is no longer there' % path]
+    d = same_path[0]
+    want, have = expect.get('identity') or {}, d.get('identity') or {}
+    if not (want.get('wwn') or want.get('serial') or want.get('diskseq')):
+        return ['the plan does not identify %s' % path]
+    reasons = ['%s changed from "%s" to "%s"' % (k, want.get(k, ''), have.get(k, ''))
+               for k in sorted(set(want) | set(have)) if str(want.get(k, '')) != str(have.get(k, ''))]
+    if d.get('unreadable'):
+        reasons.append('it cannot be read: %s' % d['unreadable'])
+
+    if operation == 'format':
+        if expect.get('action') != 'format' or expect.get('preview'):
+            reasons.append('it was not planned for formatting')
+        # all the rules of the plan again, on the disk as it is now
+        fresh = make_plan([d], 1, label_prefix, mount_prefix, wipe, exclude, min_size)
+        if len(fresh['to_format']) != 1:
+            reasons.append('; '.join(fresh['errors'][:1] + [x['reason'] for x in fresh['not_used']]) or 'it is not usable')
+        elif fresh['to_format'][0]['had'] != expect.get('had', ''):
+            reasons.append('it now holds "%s", the plan says "%s"' % (fresh['to_format'][0]['had'], expect.get('had', '')))
+        taken = [x['path'] for x in disks if x.get('label') == expect['label']]
+        if taken:
+            reasons.append('the label %s is already on %s' % (expect['label'], ', '.join(taken)))
+        return reasons
+
+    if path in exclude:
+        reasons.append('it is excluded by minio_exclude_disks')
+    if contents(d) != ['xfs']:
+        reasons.append('it holds %s instead of xfs' % (', '.join(contents(d)) or 'nothing'))
+    if (d.get('label') or '') != expect['label']:
+        reasons.append('its label is "%s" instead of "%s"' % (d.get('label') or '', expect['label']))
+    if d.get('children') or d.get('holders') or d.get('pttype'):
+        reasons.append('it is partitioned or in use')
+    if d.get('mountpoint') and (operation == 'wipe' or d['mountpoint'] != expect['mount']):
+        reasons.append('it is mounted at %s' % d['mountpoint'])
+    return reasons
+
+
 def make_plan(disks, drives, label_prefix, mount_prefix, wipe=False, exclude=(), min_size=0,
               existing_only=False, data_paths=(), assume_wiped=False,
               allow_larger=False):
@@ -73,11 +146,13 @@ def make_plan(disks, drives, label_prefix, mount_prefix, wipe=False, exclude=(),
     current = []
     label_re = re.compile('^%s([1-9][0-9]*)$' % re.escape(label_prefix))
 
+    ids = Counter(hardware_id(d) for d in disks if d.get('type') == 'disk' and hardware_id(d))
+
     for d in sorted(disks, key=lambda x: natural(x['name'])):
         size = int(d.get('size') or 0)
         fstype = d.get('fstype') or d.get('signature')
         info = {'path': d['path'], 'size': size, 'size_h': human(size), 'serial': d.get('serial') or '',
-                'label': d.get('label') or ''}
+                'label': d.get('label') or '', 'identity': d.get('identity') or {}}
 
         def skip(reason):
             skipped.append(dict(info, reason=reason))
@@ -134,6 +209,10 @@ def make_plan(disks, drives, label_prefix, mount_prefix, wipe=False, exclude=(),
             skip('removable')
         elif size < min_size:
             skip('smaller than minimum size')
+        elif not hardware_id(d) and not (d.get('identity') or {}).get('diskseq'):
+            skip('has no WWN, serial number or kernel sequence number, so a swap could not be noticed')
+        elif ids[hardware_id(d)] > 1:
+            skip('has the same WWN or serial number as another disk (multipath or clone?)')
         elif [x for x in found if x not in WIPEABLE]:
             skip('protected, holds %s: never formatted, even with minio_wipe_disks' % ', '.join(found))
         elif len(found) > 1:
@@ -206,6 +285,7 @@ def probe_disks(run):
             continue
         holders = '/sys/block/%s/holders' % d['kname']
         d['holders'] = os.listdir(holders) if os.path.isdir(holders) else []
+        d['identity'] = identity(d)
         d['unreadable'] = read_error(d['path'], d.get('size'))
         if d['unreadable']:
             continue
@@ -218,6 +298,7 @@ def probe_disks(run):
             d['pttype'] = d.get('pttype') or tags.get('PTTYPE')
             d['label'] = tags.get('LABEL') or d.get('label')
             d['fstype'] = tags.get('TYPE') or d.get('fstype')
+            d['identity']['fs_uuid'] = tags.get('UUID') or ''
         elif rc != 2:
             d['unreadable'] = 'blkid rc=%d %s' % (rc, (err or out).strip())
         # Lists every signature, also those that blkid leaves out
@@ -230,9 +311,46 @@ def probe_disks(run):
     return disks
 
 
+def write_disk(module, p):
+    """verify, format or wipe one planned disk. Fails without writing if anything differs from the plan."""
+    op, expect = p['operation'], p['expect'] or {}
+    if not expect.get('path') or 'label' not in expect or 'mount' not in expect:
+        module.fail_json(msg='expect must be one entry of the plan')
+    path = expect['path']
+    refused = 'Refusing to %s %s: %%s. Nothing was written to it.' % (op, path)
+    try:
+        # Kept open until the end: while a disk is open, the kernel does not give its name to another one
+        held = open(path, 'rb')
+    except (IOError, OSError) as e:
+        module.fail_json(msg=refused % e)
+    try:
+        disks = probe_disks(module.run_command)
+    except (RuntimeError, ValueError, KeyError) as e:
+        module.fail_json(msg=refused % ('cannot list the disks: %s' % e))
+    exclude = set(p['exclude']) | set(os.path.realpath(x) for x in p['exclude'])
+    reasons = why_not(op, expect, disks, p['label_prefix'], p['mount_prefix'], p['wipe'], exclude, p['min_size_gb'] * 1024 ** 3)
+    if reasons:
+        module.fail_json(msg=refused % '; '.join(reasons))
+    if op == 'verify' or module.check_mode:
+        module.exit_json(changed=op != 'verify')
+
+    if op == 'format':
+        # Without -f, mkfs.xfs itself also refuses a disk that already holds data
+        cmd = ['mkfs.xfs'] + (['-f'] if expect.get('had') else []) + ['-L', expect['label'], path]
+    else:
+        cmd = ['wipefs', '-a', path]      # also refuses by itself if the disk is still in use
+    rc, out, err = module.run_command(cmd)
+    held.close()
+    if rc != 0:
+        module.fail_json(msg='%s failed: %s' % (' '.join(cmd), (err or out).strip()), cmd=cmd, rc=rc)
+    module.exit_json(changed=True, cmd=cmd)
+
+
 def main():
     module = AnsibleModule(argument_spec=dict(
-        drives=dict(type='int', required=True),
+        operation=dict(type='str', default='plan', choices=['plan', 'verify', 'format', 'wipe']),
+        expect=dict(type='dict'),
+        drives=dict(type='int', default=1),
         label_prefix=dict(type='str', default='MINIODISK'),
         mount_prefix=dict(type='str', default='/mnt/miniodisk'),
         wipe=dict(type='bool', default=False),
@@ -244,6 +362,8 @@ def main():
         data_paths=dict(type='list', elements='str', default=[]),
     ), supports_check_mode=True)
     p = module.params
+    if p['operation'] != 'plan':
+        write_disk(module, p)
 
     try:
         disks = probe_disks(module.run_command)

@@ -1,14 +1,20 @@
 ---
+# Before every step the module checks that this is still the disk that was shown and confirmed:
+# same WWN, serial number, size, filesystem UUID and label
+- name: "Check that {{ drive.path }} has not changed since it was confirmed"
+  minio_disk: &disk
+    operation: verify
+    expect: "{{ drive }}"
+    label_prefix: "{{ minio_label_prefix }}"
+    mount_prefix: "{{ minio_mount_prefix }}"
+    exclude: "{{ minio_exclude_disks }}"
+
 - name: "Unmount {{ drive.mount }} and remove it from fstab"
   ansible.posix.mount:
     path: "{{ drive.mount }}"
     state: absent
 
-- name: "Check that {{ drive.path }} is unmounted and its label is still {{ drive.label or 'empty' }}"
-  ansible.builtin.shell: |
-    ! findmnt -n -S {{ drive.path }} && [ "$(blkid -p -o value -s LABEL {{ drive.path }})" = {{ drive.label | quote }} ]
-  changed_when: false
-
-# wipefs also refuses by itself if the disk is still in use
 - name: "Wipe {{ drive.path }}"
-  ansible.builtin.command: "wipefs -a {{ drive.path }}"
+  minio_disk:
+    <<: *disk
+    operation: wipe

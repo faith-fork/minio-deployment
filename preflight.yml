@@ -28,7 +28,7 @@
       ansible.builtin.import_tasks: tasks/read-volumes.yml
 
     - name: Look at the disks (read-only)
-      minio_disk_plan:
+      minio_disk:
         drives: 999
         label_prefix: "{{ minio_label_prefix }}"
         mount_prefix: "{{ minio_mount_prefix }}"
@@ -147,7 +147,7 @@
       run_once: true
 
     - name: Plan disks (read-only)
-      minio_disk_plan:
+      minio_disk:
         drives: "{{ minio_drives_per_node }}"
         label_prefix: "{{ minio_label_prefix }}"
         mount_prefix: "{{ minio_mount_prefix }}"

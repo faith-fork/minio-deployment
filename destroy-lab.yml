@@ -15,8 +15,7 @@
       ansible.builtin.import_tasks: tasks/read-volumes.yml
 
     - name: Find MinIO drives (read-only)
-      minio_disk_plan:
-        drives: 1            # ignored with existing_only
+      minio_disk:
         label_prefix: "{{ minio_label_prefix }}"
         mount_prefix: "{{ minio_mount_prefix }}"
         exclude: "{{ minio_exclude_disks }}"
@@ -77,6 +76,16 @@
   gather_facts: false
   any_errors_fatal: true
   tasks:
+    - name: Check that no drive has changed since it was confirmed
+      minio_disk:
+        operation: verify
+        expect: "{{ item }}"
+        exclude: "{{ minio_exclude_disks }}"
+      loop: "{{ destroy_plan.drives }}"
+      loop_control:
+        label: "{{ item.path }} {{ item.label }}"
+      when: minio_manage_disks
+
     - name: Find installed services
       ansible.builtin.service_facts:
 

@@ -5,7 +5,7 @@ import unittest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 sys.path[:0] = [os.path.join(ROOT, 'library'), os.path.join(ROOT, 'filter_plugins')]
-from minio_disk_plan import make_plan, natural  # noqa: E402
+from minio_disk import make_plan, natural, why_not  # noqa: E402
 from minio_layout import best_drives, hostname_problem, minio_larger_choice, minio_layout, minio_membership, minio_pools, minio_resolve_drives, \
     minio_servers, minio_volume_info  # noqa: E402
 
@@ -13,7 +13,7 @@ GB = 1024 ** 3
 
 
 def disk(name, size=100, **kw):
-    return dict(dict(name=name, path='/dev/' + name, type='disk', size=size * GB), **kw)
+    return dict(dict(name=name, path='/dev/' + name, type='disk', size=size * GB, serial='serial-' + name), **kw)
 
 
 OS_DISK = disk('sda', 50, pttype='gpt', children=[{'name': 'sda1'}])
@@ -25,6 +25,59 @@ def letters(n):
 
 def plan(disks, drives, **kw):
     return make_plan(disks, drives, 'MINIODISK', '/mnt/miniodisk', **kw)
+
+
+
+class DiskIdentity(unittest.TestCase):
+    ID = {'wwn': '0x5000', 'serial': 'A', 'model': 'M', 'size': 100 * GB, 'diskseq': '7', 'boot_id': 'b', 'fs_uuid': ''}
+
+    def fresh(self, identity=None, **kw):
+        return disk('sdb', serial='A', wwn='0x5000', identity=dict(self.ID, **(identity or {})), **kw)
+
+    def why(self, now, operation='format', plan_wipe=False, others=(), **expect):
+        want = plan([self.fresh()], 1)['drives'][0]
+        return ' '.join(why_not(operation, dict(want, **expect), [now] + list(others), 'MINIODISK', '/mnt/miniodisk', plan_wipe))
+
+    def test_unchanged_disk(self):
+        self.assertEqual(self.why(self.fresh()), '')
+
+    def test_every_part_of_the_identity_counts(self):
+        for key in self.ID:
+            self.assertIn(key + ' changed', self.why(self.fresh({key: 'other'})), key)
+            self.assertIn(key + ' changed', self.why(self.fresh({key: ''}, **{})) if self.ID[key] else key + ' changed')
+
+    def test_state_changes(self):
+        for change in ({'fstype': 'xfs'}, {'signatures': ['LVM2_member']}, {'pttype': 'gpt'}, {'mountpoint': '/x'}, {'ro': True},
+                       {'holders': ['dm-0']}, {'unreadable': 'I/O error'}, {'type': 'part'}):
+            for wipe in (False, True):
+                self.assertNotEqual(self.why(self.fresh(**change), plan_wipe=wipe), '', (change, wipe))
+
+    def test_gone_unplanned_or_unidentified(self):
+        self.assertIn('no longer there', self.why(disk('sdc')))
+        self.assertIn('not planned', self.why(self.fresh(), action='keep'))
+        self.assertIn('not planned', self.why(self.fresh(), preview=True))
+        self.assertIn('does not identify', self.why(self.fresh(), identity={}))
+        self.assertIn('already on /dev/sdc', self.why(self.fresh(), others=[disk('sdc', label='MINIODISK1')]))
+
+    def test_wipe(self):
+        def now(**kw):
+            return self.fresh({'fs_uuid': 'u'}, **dict(dict(fstype='xfs', label='MINIODISK1'), **kw))
+        want = plan([now(mountpoint='/mnt/miniodisk1')], 1, existing_only=True)['drives'][0]
+
+        def why(operation, d):
+            return ' '.join(why_not(operation, want, [d], 'MINIODISK', '/mnt/miniodisk'))
+        self.assertEqual((why('verify', now(mountpoint='/mnt/miniodisk1')), why('wipe', now())), ('', ''))
+        self.assertIn('mounted', why('wipe', now(mountpoint='/mnt/miniodisk1')))
+        self.assertIn('mounted', why('verify', now(mountpoint='/other')))
+        for change in ({'label': 'MINIODISK2'}, {'label': None}, {'fstype': 'ext4'}, {'signatures': ['xfs', 'LVM2_member']}):
+            self.assertNotEqual(why('wipe', now(**change)), '', change)
+        self.assertIn('fs_uuid', ' '.join(why_not('wipe', want, [self.fresh({'fs_uuid': 'v'}, fstype='xfs', label='MINIODISK1')],
+                                                  'MINIODISK', '/mnt/miniodisk')))
+
+    def test_disks_that_cannot_be_told_apart_are_not_used(self):
+        self.assertIn('no WWN', plan([disk('sdb', serial='')], 1)['not_used'][0]['reason'])
+        self.assertEqual(plan([disk('sdb', serial='', identity={'diskseq': '9'})], 1)['usable'], 1)
+        self.assertEqual(plan([disk('sdb', serial='S'), disk('sdc', serial='S')], 1)['usable'], 0)
 
 
 class Disks(unittest.TestCase):

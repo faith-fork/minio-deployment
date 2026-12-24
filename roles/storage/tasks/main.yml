@@ -11,14 +11,8 @@
   vars:
     packages: [xfsprogs, cronie]
 
-# Without -f, mkfs.xfs itself also refuses a disk that already holds data.
-- name: Format disks marked FORMAT in the plan
-  ansible.builtin.command:
-    argv: "{{ ['mkfs.xfs'] + (['-f'] if minio_wipe_disks else []) + ['-L', item.label, item.path] }}"
-  loop: "{{ disk_plan.to_format }}"
-  loop_control:
-    label: "{{ item.path }} -> {{ item.label }}"
-  register: formatted
+- name: Format the planned disks
+  ansible.builtin.import_tasks: format.yml
 
 - name: Refresh disk labels
   ansible.builtin.command: udevadm settle --timeout=30

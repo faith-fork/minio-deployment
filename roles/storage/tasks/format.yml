@@ -1,0 +1,23 @@
+---
+# The module looks at each disk again right before writing. It stops unless the disk is still the
+# one that was shown and confirmed: same WWN, serial number, size and contents.
+- name: Check every disk marked FORMAT before the first one is written
+  minio_disk: &format
+    operation: format
+    expect: "{{ item }}"
+    label_prefix: "{{ minio_label_prefix }}"
+    mount_prefix: "{{ minio_mount_prefix }}"
+    wipe: "{{ minio_wipe_disks }}"
+    exclude: "{{ minio_exclude_disks }}"
+  loop: "{{ disk_plan.to_format }}"
+  loop_control:
+    label: "{{ item.path }} -> {{ item.label }}"
+  check_mode: true
+  changed_when: false
+
+- name: Format disks marked FORMAT in the plan
+  minio_disk: *format
+  loop: "{{ disk_plan.to_format }}"
+  loop_control:
+    label: "{{ item.path }} -> {{ item.label }}"
+  register: formatted

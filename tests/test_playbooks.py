@@ -137,7 +137,7 @@ class DiskTest(PlaybookTest):
 
     def plan(self, **args):
         args = dict({'drives': 1, 'min_size_gb': 0}, **args)
-        rc, out = self.play([{'minio_disk_plan': args, 'register': 'p'},
+        rc, out = self.play([{'minio_disk': args, 'register': 'p'},
                              {'copy': {'content': '{{ p | to_json }}', 'dest': self.path('plan.json')}}], env=self.env)
         self.assertEqual(rc, 0, out)
         with open(self.path('plan.json')) as f:
@@ -191,9 +191,86 @@ class DiskContents(DiskTest):
         for text in ('', 'garbage', '{}', '{"blockdevices": [{"name": "x"'):
             with open(self.path('lsblk.json'), 'w') as f:
                 f.write(text)
-            rc, out = self.play([{'minio_disk_plan': {'drives': 1}}], env=self.env)
+            rc, out = self.play([{'minio_disk': {'drives': 1}}], env=self.env)
             self.assertNotEqual(rc, 0, out)
             self.assertIn('Cannot list the disks', out)
+
+
+
+class DiskChangesAfterConfirmation(DiskTest):
+    """Plan, then change a disk, then run the real format and wipe tasks on the old plan"""
+    MB = 1100
+
+    def head(self, name):
+        with open(self.path(name), 'rb') as f:
+            return f.read(4 * 1024 ** 2)
+
+    def run_after(self, change, tasks, **plan):
+        """Two drives are planned; change runs between the plan and the tasks"""
+        p = self.plan(drives=2, min_size_gb=1, mount_prefix=self.path('mnt'), **plan)
+        self.assertEqual((len(p['drives']), p['errors']), (2, []))
+        change()
+        self.lsblk()
+        return p, self.play(tasks, dict({'disk_plan': p, 'destroy_plan': p, 'minio_mount_prefix': self.path('mnt')},
+                                        minio_wipe_disks=plan.get('wipe', False)), env=self.env)
+
+    FORMAT = [{'include_role': {'name': 'storage', 'tasks_from': 'format.yml'}}]
+    WIPE = [{'include_tasks': 'tasks/destroy-disk.yml', 'loop': '{{ destroy_plan.drives }}', 'loop_control': {'loop_var': 'drive'}}]
+
+    def test_unchanged_disks_are_formatted_then_wiped(self):
+        self.disk('sdb', self.MB)
+        self.disk('sdc', self.MB, make=['mkfs.ext4', '-q', '-F'])
+        p, (rc, out) = self.run_after(lambda: None, self.FORMAT, wipe=True)
+        self.assertEqual(rc, 0, out)
+        for d in p['drives']:
+            label = subprocess.check_output(['blkid', '-p', '-o', 'value', '-s', 'LABEL', d['path']], universal_newlines=True)
+            self.assertEqual(label.strip(), d['label'])
+        p, (rc, out) = self.run_after(lambda: None, self.WIPE, existing_only=True)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([subprocess.call(['blkid', '-p', d['path']]) for d in p['drives']], [2, 2])
+
+    def test_format_stops_and_writes_to_no_disk(self):
+        def lvm():
+            with open(self.path('sdc'), 'r+b') as f:
+                f.seek(LVM[0][0])
+                f.write(LVM[0][1])
+        changes = {
+            'replaced': lambda: self.disks['sdc'].update(serial='another'),
+            'names swapped': lambda: (self.disks['sdb'].update(serial='serial-sdc'), self.disks['sdc'].update(serial='serial-sdb')),
+            'resized': lambda: self.disks['sdc'].update(size=2 * 1024 ** 3),
+            'removed': lambda: self.disks.pop('sdc'),
+            'mounted': lambda: self.disks['sdc'].update(mountpoint='/data'),
+            'partitioned': lambda: self.disks['sdc'].update(pttype='gpt'),
+            'got a filesystem': lambda: subprocess.run(['mkfs.ext4', '-q', '-F', self.path('sdc')], check=True),
+            'got LVM': lvm,
+        }
+        for name, change in changes.items():
+            for wipe in (False, True):
+                with self.subTest(change=name, wipe=wipe):
+                    self.disks = {}
+                    self.disk('sdb', self.MB)
+                    self.disk('sdc', self.MB)
+                    seen = {}
+                    p, (rc, out) = self.run_after(lambda: (change(), seen.update(sdb=self.head('sdb'), sdc=self.head('sdc'))),
+                                                  self.FORMAT, wipe=wipe)
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertIn('Refusing to format', out)
+                    self.assertEqual((self.head('sdb'), self.head('sdc')), (seen['sdb'], seen['sdc']))
+
+    def test_wipe_stops_before_the_changed_disk(self):
+        def another_filesystem():       # same name, size, serial number and label
+            subprocess.run(['mkfs.xfs', '-q', '-f', '-L', 'MINIODISK1', self.path('sdb')], check=True)
+        for name, change in {'replaced': lambda: self.disks['sdb'].update(serial='another'),
+                             'new filesystem': another_filesystem}.items():
+            with self.subTest(change=name):
+                self.disks = {}
+                self.disk('sdb', self.MB, make=['mkfs.xfs', '-q', '-L', 'MINIODISK1'])
+                self.disk('sdc', self.MB, make=['mkfs.xfs', '-q', '-L', 'MINIODISK2'])
+                seen = {}
+                p, (rc, out) = self.run_after(lambda: (change(), seen.update(sdb=self.head('sdb'))), self.WIPE, existing_only=True)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn('Refusing to verify', out)
+                self.assertEqual(self.head('sdb'), seen['sdb'])
 
 
 if __name__ == '__main__':
