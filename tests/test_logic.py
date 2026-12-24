@@ -6,8 +6,8 @@ import unittest
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 sys.path[:0] = [os.path.join(ROOT, 'library'), os.path.join(ROOT, 'filter_plugins')]
 from minio_disk_plan import make_plan, natural  # noqa: E402
-from minio_layout import best_drives, hostname_problem, minio_larger_choice, minio_layout, minio_outside_hosts, minio_pools, minio_resolve_drives, \
-    minio_volume_info  # noqa: E402
+from minio_layout import best_drives, hostname_problem, minio_larger_choice, minio_layout, minio_membership, minio_pools, minio_resolve_drives, \
+    minio_servers, minio_volume_info  # noqa: E402
 
 GB = 1024 ** 3
 
@@ -262,13 +262,107 @@ class LargerDisks(unittest.TestCase):
 
 
 class ExistingCluster(unittest.TestCase):
-    def test_outside_hosts(self):
-        volumes = 'http://node0{1...2}:9000/mnt/d{1...4}/minio http://node0{1...2}CL3:9000/mnt/d{1...6}/minio'
-        inv = {'node01CL3': {'ansible_host': '192.0.2.1'}, 'node02CL3': {'ansible_host': '192.0.2.2'}}
-        self.assertEqual(minio_outside_hosts(volumes, {'minio': list(inv)}, inv), ['node01', 'node02'])
-        self.assertEqual(minio_outside_hosts('http://192.0.2.{1...2}/d', {'minio': list(inv)}, inv), [])
-        self.assertEqual(minio_outside_hosts('/mnt/d{1...4}', {'minio': list(inv)}, inv), [])
+    def test_volume_info(self):
         self.assertEqual(minio_volume_info('https://n{01...10}.lab:9000/d')['hosts'][-1], 'n10.lab')
+
+
+class Membership(unittest.TestCase):
+    """The inventory must hold exactly the servers of the existing cluster"""
+    IPS = {'alpha': '192.0.2.1', 'bravo': '192.0.2.2', 'db7': '192.0.2.3', 'zulu': '192.0.2.4'}
+    ALIASES = {'lab-pool1-node%d' % i: [ip] for i, ip in enumerate(sorted(IPS.values()), 1)}
+    VOLUMES = 'http://lab-pool1-node{1...4}:9000/mnt/miniodisk{1...4}/minio'
+
+    def setUp(self):
+        self.full = minio_servers(*self.inventory(self.IPS))
+
+    @staticmethod
+    def inventory(ips, **facts):
+        return {'minio': list(ips)}, dict((h, dict(facts, ansible_host=ip)) for h, ip in ips.items())
+
+    def check(self, ips, record=None, selected=None, **facts):
+        groups, hostvars = self.inventory(ips, **facts)
+        r = minio_membership(groups, hostvars, record or {}, selected or list(ips), 'lab')
+        return ' '.join(r['missing']), ' '.join(r['problems'])
+
+    def only(self, *names):
+        return dict((h, self.IPS[h]) for h in names)
+
+    def test_new_and_complete_clusters_pass(self):
+        self.assertEqual(self.check(self.IPS), ('', ''))
+        mark = {'drives': 4, 'servers': self.full}
+        for record in ({}, {'nodes': list(self.IPS.values())}, {'servers': self.full}):
+            self.assertEqual(self.check(self.IPS, record, cluster_mark=mark, existing_volumes=self.VOLUMES,
+                                        volume_ips=self.ALIASES), ('', ''))
+
+    def test_partial_inventory_with_generated_aliases(self):
+        three = self.only('alpha', 'bravo', 'db7')
+        # each source of truth is enough on its own
+        for case in ({'record': {'servers': self.full}}, {'record': {'nodes': list(self.IPS.values())}},
+                     {'cluster_mark': {'drives': 4, 'servers': self.full}},
+                     {'existing_volumes': self.VOLUMES, 'volume_ips': self.ALIASES}):
+            missing, problems = self.check(three, **case)
+            self.assertIn('192.0.2.4', missing, case)
+            self.assertEqual(problems, '')
+
+    def test_alias_is_never_trusted_by_its_name(self):
+        # does not resolve and no record: unknown
+        self.assertIn('cannot tell', self.check(self.IPS, existing_volumes=self.VOLUMES)[0])
+        # /etc/hosts lost, but a record matches the whole inventory
+        self.assertEqual(self.check(self.IPS, {'servers': self.full}, existing_volumes=self.VOLUMES), ('', ''))
+        # a record matches, but the volumes name one more server
+        self.assertIn('cannot tell', self.check(self.IPS, {'servers': self.full},
+                                                existing_volumes=self.VOLUMES.replace('4}:', '5}:'))[0])
+        # the alias points at a server that is not in the inventory
+        moved = dict(self.ALIASES, **{'lab-pool1-node4': ['192.0.2.99']})
+        self.assertIn('192.0.2.99', self.check(self.IPS, existing_volumes=self.VOLUMES, volume_ips=moved)[0])
+
+    def test_same_count_different_server(self):
+        swapped = dict(self.only('alpha', 'bravo', 'db7'), other='192.0.2.9')
+        missing, problems = self.check(swapped, {'servers': self.full})
+        self.assertIn('zulu (192.0.2.4)', missing)
+        self.assertIn('other (192.0.2.9) is in the inventory but not part', problems)
+
+    def test_unexpected_server(self):
+        five = dict(self.IPS, extra='192.0.2.5')
+        for case in ({'record': {'servers': self.full}}, {'record': {'nodes': list(self.IPS.values())}},
+                     {'cluster_mark': {'drives': 4, 'servers': self.full}},
+                     {'cluster_mark': {'drives': 4}, 'existing_volumes': self.VOLUMES, 'volume_ips': self.ALIASES}):
+            self.assertIn('extra', self.check(five, **case)[1], case)
+
+    def test_name_ip_and_pool_must_agree(self):
+        self.assertIn('has IP 192.0.2.4', self.check(dict(self.IPS, zulu='192.0.2.40'), {'servers': self.full})[1])
+        renamed = dict(self.only('alpha', 'bravo', 'db7'), yankee='192.0.2.4')
+        self.assertIn('calls it yankee', self.check(renamed, {'servers': self.full})[1])
+        groups, hostvars = self.inventory(self.IPS)
+        groups.update(pool1=['alpha', 'bravo'], pool2=['db7', 'zulu'])
+        record = {'servers': minio_servers(groups, hostvars)}
+        self.assertEqual(minio_membership(groups, hostvars, record, list(self.IPS), 'lab')['problems'], [])
+        groups.update(pool1=['alpha', 'db7'], pool2=['bravo', 'zulu'])
+        self.assertIn('belongs to pool', ' '.join(minio_membership(groups, hostvars, record, list(self.IPS), 'lab')['problems']))
+
+    def test_duplicate_identities(self):
+        self.assertIn('same IP address twice: bravo, zulu', self.check(dict(self.IPS, zulu='192.0.2.2'))[1])
+        self.assertIn('same name twice', self.check(dict(self.IPS, ZULU='192.0.2.8'))[1])
+        twice = dict(self.ALIASES, **{'lab-pool1-node4': ['192.0.2.3']})
+        self.assertIn('are the same server, db7', self.check(self.IPS, existing_volumes=self.VOLUMES, volume_ips=twice)[1])
+
+    def test_limit_is_refused(self):
+        self.assertIn('leaves out zulu', self.check(self.IPS, selected=['alpha', 'bravo', 'db7'])[1])
+
+    def test_real_names(self):
+        ips = {'n1': '192.0.2.1', 'n2': '192.0.2.2'}
+        volumes = 'http://n{1...2}.lab.local:9000/d'
+        self.assertEqual(self.check(ips, existing_volumes=volumes), ('', ''))
+        self.assertIn('n3', self.check(ips, existing_volumes='http://n{1...3}:9000/d')[0])
+        self.assertEqual(self.check(ips, existing_volumes='http://192.0.2.{1...2}:9000/d'), ('', ''))
+        self.assertEqual(self.check(ips, existing_volumes='/mnt/d{1...4}'), ('', ''))
+        # same name, but there it means another machine
+        self.assertIn('n2 is 192.0.2.77', self.check(ips, existing_volumes='http://n{1...2}:9000/d',
+                                                     volume_ips={'n2': ['192.0.2.77']})[0])
+
+    def test_unknown_membership(self):
+        self.assertIn('nothing records', self.check(self.IPS, cluster_mark={'drives': 4})[0])
+
 
 
 if __name__ == '__main__':

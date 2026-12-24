@@ -263,16 +263,122 @@ def minio_volume_info(volumes):
     return {'hosts': sorted(hosts), 'paths': sorted(p for p in paths if p.startswith('/'))}
 
 
-def minio_outside_hosts(volumes, groups, hostvars, aliases=()):
-    """Servers named in an existing MINIO_VOLUMES that are not in the inventory"""
-    known = set(a.lower() for a in aliases)
-    for h in groups['minio']:
-        known.update([h.lower(), str(hostvars[h].get('ansible_host', h)).lower()])
-    return [h for h in minio_volume_info(volumes)['hosts']
-            if h.lower() not in known and h.lower().split('.')[0] not in known]
+def minio_servers(groups, hostvars):
+    """Identity of every server in the inventory: {name: {'ip': ..., 'pool': ...}}"""
+    pools = dict((h, name) for name, hosts in _members(groups)[0] for h in hosts)
+    return dict((h, {'ip': str(hostvars[h].get('ansible_host', h)), 'pool': pools.get(h, '')})
+                for h in groups['minio'])
+
+
+def _compare(source, expected, inventory):
+    """Compare recorded servers with the inventory. Returns (missing, problems)."""
+    missing, problems = [], []
+    by_ip = dict((v['ip'], h) for h, v in inventory.items())
+    for name, want in sorted(expected.items()):
+        have = inventory.get(name)
+        if have and have['ip'] != want['ip']:
+            problems.append('%s: %s has IP %s, the inventory says %s.' % (source, name, want['ip'], have['ip']))
+        elif have and want.get('pool') and have['pool'] != want['pool']:
+            problems.append('%s: %s belongs to %s, the inventory puts it in %s.'
+                            % (source, name, want['pool'], have['pool']))
+        elif not have and want['ip'] in by_ip:
+            problems.append('%s: the server at %s is %s, the inventory calls it %s.'
+                            % (source, want['ip'], name, by_ip[want['ip']]))
+        elif not have:
+            missing.append('%s: %s (%s) is part of the cluster but not in the inventory.' % (source, name, want['ip']))
+    known = set(v['ip'] for v in expected.values())
+    for name, have in sorted(inventory.items()):
+        if name not in expected and have['ip'] not in known:
+            problems.append('%s: %s (%s) is in the inventory but not part of the cluster.' % (source, name, have['ip']))
+    return missing, problems
+
+
+def minio_lookup_ips(results):
+    """Loop results of 'getent ahostsv4 <name>' -> {name: [IPs]}"""
+    return dict((r['item'], sorted(set(line.split()[0] for line in r.get('stdout', '').splitlines() if line.strip())))
+                for r in results)
+
+
+def minio_membership(groups, hostvars, record, selected, cluster):
+    """Check that the inventory holds exactly the servers of the existing cluster.
+
+    record: this machine's cluster.json, or {}. selected: the hosts in this run, fewer with --limit.
+    Uses each server's cluster_mark, existing_volumes and volume_ips (volume host -> IPs, as that
+    server resolves them). Returns two lists of messages: missing (members that the inventory
+    lacks, or that cannot be matched to it) and problems (everything else).
+    """
+    inventory = minio_servers(groups, hostvars)
+    missing, problems, verified = [], [], False
+
+    left_out = sorted(set(groups['minio']) - set(selected))
+    if left_out:
+        problems.append('This run leaves out %s. Run it for the whole cluster, without --limit.' % ', '.join(left_out))
+    for what, key in (('IP address', lambda h: inventory[h]['ip']), ('name', lambda h: h.lower())):
+        seen = {}
+        for h in sorted(inventory):
+            seen.setdefault(key(h), []).append(h)
+        problems += ['The inventory lists the same %s twice: %s.' % (what, ', '.join(v))
+                     for v in seen.values() if len(v) > 1]
+
+    sources = [('Record on this machine', record)]
+    sources += [('Record on ' + h, hostvars[h].get('cluster_mark') or {}) for h in sorted(selected)]
+    for source, data in sources:
+        if data.get('servers'):
+            result = _compare(source, data['servers'], inventory)
+        elif data.get('nodes'):       # written before names were recorded: IPs only
+            ips = dict((v['ip'], h) for h, v in inventory.items())
+            result = _compare(source, dict((ips.get(ip, 'the server at ' + ip), {'ip': ip}) for ip in data['nodes']),
+                              inventory)
+        else:
+            continue
+        missing += result[0]
+        problems += result[1]
+        verified = verified or not (result[0] or result[1])
+
+    names = dict((h.lower(), h) for h in inventory)
+    by_ip = dict((v['ip'], h) for h, v in inventory.items())
+    alias = re.compile('^%s-pool[0-9]+-node[0-9]+$' % re.escape(cluster))
+    any_volumes = False
+    for h in sorted(selected):
+        volume_hosts = minio_volume_info(hostvars[h].get('existing_volumes') or '')['hosts']
+        ips = hostvars[h].get('volume_ips') or {}
+        any_volumes = any_volumes or bool(volume_hosts)
+        matched, unresolved = {}, []
+        for v in volume_hosts:
+            found = [ip for ip in ips.get(v) or [] if not ip.startswith('127.')]
+            server = names.get(v.lower()) or names.get(v.lower().split('.')[0]) or by_ip.get(v)
+            if server and found and inventory[server]['ip'] not in found:
+                missing.append('MINIO_VOLUMES on %s: %s is %s there, but the inventory says %s.'
+                               % (h, v, ', '.join(found), inventory[server]['ip']))
+                continue
+            server = server or next((by_ip[ip] for ip in found if ip in by_ip), None)
+            if server:
+                matched.setdefault(server, []).append(v)
+            elif not found and alias.match(v):
+                unresolved.append(v)
+            else:
+                missing.append('MINIO_VOLUMES on %s: %s%s is not in the inventory.'
+                               % (h, v, ' (%s)' % ', '.join(found) if found else ''))
+        problems += ['MINIO_VOLUMES on %s: %s are the same server, %s.' % (h, ' and '.join(v), server)
+                     for server, v in sorted(matched.items()) if len(v) > 1]
+        # A generated alias that no longer resolves proves nothing by its name. It is accepted only if
+        # a record already matched the whole inventory and the number of servers is right.
+        complete = len(matched) + len(unresolved) == len(inventory)
+        if unresolved and not (verified and complete):
+            missing.append('MINIO_VOLUMES on %s: cannot tell which servers these are: %s.' % (h, ', '.join(unresolved)))
+        elif volume_hosts and hostvars[h].get('cluster_mark') and not complete:
+            extra = sorted(set(inventory) - set(matched))
+            if extra and not missing:
+                problems.append('MINIO_VOLUMES on %s does not include %s from the inventory.' % (h, ', '.join(extra)))
+
+    marked = [h for h in sorted(selected) if hostvars[h].get('cluster_mark')]
+    if marked and not (any_volumes or record or any(hostvars[h]['cluster_mark'].get('servers') for h in marked)):
+        missing.append('%s belong to cluster %s, but nothing records which other servers do.' % (', '.join(marked), cluster))
+    return {'missing': missing, 'problems': problems}
 
 
 class FilterModule(object):
     def filters(self):
         return {'minio_pools': minio_pools, 'minio_resolve_drives': minio_resolve_drives, 'minio_larger_choice': minio_larger_choice,
-                'minio_volume_info': minio_volume_info, 'minio_outside_hosts': minio_outside_hosts}
+                'minio_volume_info': minio_volume_info, 'minio_servers': minio_servers,
+                'minio_lookup_ips': minio_lookup_ips, 'minio_membership': minio_membership}

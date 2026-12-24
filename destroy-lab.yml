@@ -68,6 +68,7 @@
         quiet: true
       run_once: true
   vars:
+    destroying: true
     old_clusters: "{{ ansible_play_hosts | map('extract', hostvars, 'existing_volumes') | reject('equalto', '') | unique | list }}"
     unidentified: "{{ ansible_play_hosts | map('extract', hostvars) | selectattr('cluster_unidentified') | map(attribute='inventory_hostname') | list }}"
 

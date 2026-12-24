@@ -80,10 +80,11 @@ vi inventories/lab-b/hosts.yml            # that cluster's IPs
 ansible-playbook -i inventories/lab-b preflight.yml
 ```
 
-Bootstrap writes the cluster name and ID to `/etc/minio-cluster.json` on every server and records it
+Bootstrap writes the cluster name, ID and member servers to `/etc/minio-cluster.json` on every server and records it
 in `artifacts/clusters/<name>/`. Every playbook then stops, without changes, if a server belongs to
 another cluster, if two clusters share a name, or if more than one inventory is selected.
-MinIO servers without an ID, such as hand-built ones, need an extra confirmation.
+They also stop unless the inventory holds exactly the recorded servers (names, IPs and pools) and those in
+the existing `MINIO_VOLUMES`, or if `--limit` leaves servers out. MinIO servers without an ID, such as hand-built ones, need an extra confirmation.
 
 ## Destroy and reinstall
 
@@ -95,7 +96,8 @@ ansible-playbook -i inventories/lab deploy-lab.yml
 
 Destroy lists every disk it will wipe and asks you to type the cluster name. It only wipes whole disks
 labelled `MINIODISK<n>`, or holding the paths in the server's current `MINIO_VOLUMES`; other disks are
-left alone. It stops if `MINIO_VOLUMES` names servers that are not in the inventory. It removes MinIO, `mc`,
+left alone. It stops if the cluster has servers that are not in the inventory; if those are gone for
+good, add `-e minio_ignore_outside_servers=true`. It removes MinIO, `mc`,
 node_exporter and their settings. It keeps the host setup: admin user, `/etc/hosts`, sysctl, SSH
 ports, SELinux and firewalld state. All nodes must be reachable.
 

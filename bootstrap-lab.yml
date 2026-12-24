@@ -141,7 +141,7 @@
     - name: Record the cluster on this machine
       ansible.builtin.copy:
         dest: "{{ cluster_record_file }}"
-        content: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'nodes': groups['minio'] | map('extract', hostvars, 'ansible_host') | list, 'admin_user': admin_user} | to_nice_json }}\n"
+        content: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'nodes': groups['minio'] | map('extract', hostvars, 'ansible_host') | list, 'servers': groups | minio_servers(hostvars), 'admin_user': admin_user} | to_nice_json }}\n"
         mode: "0600"
       delegate_to: localhost
       run_once: true
@@ -149,12 +149,12 @@
     - name: Record the cluster on each server
       ansible.builtin.copy:
         dest: "{{ cluster_id_file }}"
-        content: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'drives': minio_drives_per_node | int} | to_nice_json }}\n"
+        content: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'drives': minio_drives_per_node | int, 'servers': groups | minio_servers(hostvars)} | to_nice_json }}\n"
         mode: "0644"
 
     - name: Use the new record for the rest of this run
       ansible.builtin.set_fact:
-        cluster_mark: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'drives': minio_drives_per_node | int} }}"
+        cluster_mark: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'drives': minio_drives_per_node | int, 'servers': groups | minio_servers(hostvars)} }}"
 
 # Drives come last, so nothing is formatted if an earlier step fails
 - name: Prepare servers

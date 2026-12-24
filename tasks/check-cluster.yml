@@ -53,20 +53,40 @@
          | selectattr('id', 'defined') | map(attribute='id') | unique | list }}
   run_once: true
 
-# The aliases are <cluster>-pool<n>-node<m>, see minio_pools
-- name: Stop if this server is part of a cluster with servers outside this inventory
+# Generated aliases say nothing about which server they are, so names are resolved to IPs
+- name: Look up the servers named in an existing MINIO_VOLUMES
+  ansible.builtin.command:
+    argv: [getent, ahostsv4, "{{ item }}"]
+  loop: "{{ (existing_volumes | minio_volume_info).hosts }}"
+  register: volume_lookup
+  changed_when: false
+  failed_when: false
+
+- name: Note their IP addresses
+  ansible.builtin.set_fact:
+    volume_ips: "{{ volume_lookup.results | minio_lookup_ips }}"
+
+- name: Stop unless the inventory holds exactly the servers of this cluster
   ansible.builtin.assert:
-    that: outside | length == 0 or minio_ignore_outside_servers | default(false) | bool
-    fail_msg: >-
-      {{ inventory_hostname }} is part of an existing MinIO cluster that also contains
-      {{ outside | join(', ') }}, not in this inventory. Destroying or redeploying this server would damage
-      that cluster. Add those servers to the inventory, or remove this one.
-      Existing MINIO_VOLUMES={{ existing_volumes }}. Nothing was changed.
+    that:
+      - membership.problems | length == 0
+      - membership.missing | length == 0 or allow_missing
+    fail_msg: |-
+      The inventory does not match the servers of the existing cluster. Nothing was changed.
+      {% for m in membership.problems + membership.missing %}
+      - {{ m }}
+      {% endfor %}
+      Using only part of a cluster would damage it. Correct hosts.yml.
+      {{ 'To destroy only the servers in the inventory, because the others are gone for good, add -e minio_ignore_outside_servers=true.'
+         if destroying | default(false) and membership.problems | length == 0 else '' }}
+      {{ 'If this cluster was rebuilt on other servers, delete ' ~ cluster_record_file ~ '.'
+         if cluster_record and not (ansible_play_hosts | map('extract', hostvars, 'cluster_mark') | select | list) else '' }}
     quiet: true
   vars:
-    outside: >-
-      {{ existing_volumes | minio_outside_hosts(groups, hostvars)
-         | reject('match', '^' ~ minio_cluster_name ~ '-pool[0-9]+-node[0-9]+$') | list }}
+    membership: "{{ groups | minio_membership(hostvars, cluster_record, ansible_play_hosts, minio_cluster_name) }}"
+    # Only destroy may continue without members: bootstrap and deploy would reconfigure part of a cluster
+    allow_missing: "{{ (destroying | default(false) | bool) and (minio_ignore_outside_servers | default(false) | bool) }}"
+  run_once: true
 
 - name: Warn about MinIO servers without a cluster ID
   ansible.builtin.debug:
