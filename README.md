@@ -79,3 +79,8 @@ grows by adding a server pool, which this playbook does not do.
 - Reboot once after the first run to finish disabling SELinux.
 - Logs: `journalctl -u minio`.
 - Tests: `python3 -m unittest discover tests`
+
+## License
+
+[MIT](LICENSE) for the code in this repository. MinIO and `mc`, which the build script downloads
+and builds from source, are licensed separately under the GNU AGPLv3.
