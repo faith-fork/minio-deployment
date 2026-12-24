@@ -1,0 +1,63 @@
+---
+- name: Install XFS tools
+  ansible.builtin.package:
+    name: xfsprogs
+    state: present
+
+# Without -f, mkfs.xfs itself also refuses a disk that already holds data.
+- name: Format disks marked FORMAT in the plan
+  ansible.builtin.command:
+    argv: "{{ ['mkfs.xfs'] + (['-f'] if minio_wipe_disks else []) + ['-L', item.label, item.path] }}"
+  loop: "{{ disk_plan.to_format }}"
+  loop_control:
+    label: "{{ item.path }} -> {{ item.label }}"
+  register: formatted
+
+- name: Refresh disk labels
+  ansible.builtin.command: udevadm settle --timeout=30
+  when: formatted is changed
+  changed_when: false
+
+- name: Mount drives by label
+  ansible.posix.mount:
+    src: "LABEL={{ item.label }}"
+    path: "{{ item.mount }}"
+    fstype: xfs
+    # nofail: one dead drive must not stop the server from booting
+    opts: defaults,noatime,nofail
+    dump: "0"
+    passno: "2"
+    state: mounted
+  loop: "{{ disk_plan.drives }}"
+  loop_control:
+    label: "{{ item.label }} -> {{ item.mount }}"
+
+- name: Read mounted filesystems
+  ansible.builtin.command: "findmnt -n -o SOURCE,FSTYPE,LABEL --mountpoint {{ item.mount }}"
+  loop: "{{ disk_plan.drives }}"
+  loop_control:
+    label: "{{ item.mount }}"
+  register: mounted
+  changed_when: false
+  failed_when: mounted.stdout.split() != [item.path, 'xfs', item.label]
+
+- name: Install XFS retry script
+  ansible.builtin.template:
+    src: xfs-retry-settings.sh.j2
+    dest: /usr/local/sbin/minio-xfs-retry-settings.sh
+    mode: "0755"
+
+- name: Install cron
+  ansible.builtin.package:
+    name: cronie
+    state: present
+
+- name: Run XFS retry script at every boot
+  ansible.builtin.cron:
+    name: MinIO XFS retry settings
+    special_time: reboot
+    job: /usr/local/sbin/minio-xfs-retry-settings.sh
+
+- name: Apply XFS retry settings now
+  ansible.builtin.command: /usr/local/sbin/minio-xfs-retry-settings.sh
+  changed_when: false

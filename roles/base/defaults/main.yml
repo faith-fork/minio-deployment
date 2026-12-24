@@ -1,0 +1,26 @@
+---
+# From the lab runbook. vm.min_free_kbytes is reduced on servers under 16 GB RAM,
+# where reserving 1 GB would starve the system.
+base_sysctl:
+  fs.file-max: 4194303
+  vm.swappiness: 1
+  vm.vfs_cache_pressure: 10
+  vm.min_free_kbytes: "{{ 1000000 if ansible_memtotal_mb >= 15000 else (ansible_memtotal_mb * 1024 * 0.03) | int }}"
+  net.core.rmem_max: 268435456
+  net.core.wmem_max: 268435456
+  net.core.rmem_default: 67108864
+  net.core.wmem_default: 67108864
+  net.core.netdev_budget: 1200
+  net.core.optmem_max: 134217728
+  net.core.somaxconn: 65535
+  net.core.netdev_max_backlog: 250000
+  net.ipv4.tcp_rmem: 67108864 134217728 268435456
+  net.ipv4.tcp_wmem: 67108864 134217728 268435456
+  net.ipv4.tcp_low_latency: 1
+  net.ipv4.tcp_adv_win_scale: 1
+  net.ipv4.tcp_max_syn_backlog: 30000
+  net.ipv4.tcp_max_tw_buckets: 2000000
+  net.ipv4.tcp_tw_reuse: 1
+  net.ipv4.tcp_fin_timeout: 5
+  net.ipv4.conf.all.send_redirects: 0
+  net.ipv4.tcp_mtu_probing: 1

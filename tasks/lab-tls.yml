@@ -1,0 +1,35 @@
+---
+- name: Create TLS directory
+  ansible.builtin.file:
+    path: "{{ artifacts_dir }}/tls"
+    state: directory
+    mode: "0700"
+
+- name: Create lab CA (kept once created)
+  ansible.builtin.command:
+    argv: [openssl, req, -x509, -newkey, "rsa:3072", -nodes, -sha256, -days, "3650",
+           -subj, /CN=MinIO Lab CA, -addext, "keyUsage=critical,keyCertSign,cRLSign",
+           -keyout, "{{ artifacts_dir }}/tls/ca.key", -out, "{{ artifacts_dir }}/tls/ca.crt"]
+    creates: "{{ artifacts_dir }}/tls/ca.crt"
+
+- name: Write certificate names
+  ansible.builtin.template:
+    src: templates/server-cert.cnf.j2
+    dest: "{{ artifacts_dir }}/tls/server.cnf"
+    mode: "0600"
+  register: tls_names
+
+- name: Look for an existing server certificate
+  ansible.builtin.stat:
+    path: "{{ artifacts_dir }}/tls/public.crt"
+  register: tls_cert
+
+- name: Issue server certificate
+  ansible.builtin.shell: |
+    set -e
+    openssl req -new -newkey rsa:2048 -nodes -config server.cnf -keyout private.key -out server.csr
+    openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -sha256 -days 825 \
+      -extfile server.cnf -extensions v3 -out public.crt
+  args:
+    chdir: "{{ artifacts_dir }}/tls"
+  when: tls_names is changed or not tls_cert.stat.exists

@@ -1,0 +1,23 @@
+---
+- name: Create download directory
+  ansible.builtin.file:
+    path: "{{ artifacts_dir }}/node_exporter"
+    state: directory
+    mode: "0755"
+
+- name: Download node_exporter and check its published checksum
+  ansible.builtin.get_url:
+    url: "{{ ne_url }}/{{ ne_name }}.tar.gz"
+    dest: "{{ artifacts_dir }}/node_exporter/{{ ne_name }}.tar.gz"
+    checksum: "sha256:{{ ne_url }}/sha256sums.txt"
+    mode: "0644"
+  vars: &ne
+    ne_name: "node_exporter-{{ node_exporter_version }}.linux-amd64"
+    ne_url: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}"
+
+- name: Unpack node_exporter
+  ansible.builtin.unarchive:
+    src: "{{ artifacts_dir }}/node_exporter/{{ ne_name }}.tar.gz"
+    dest: "{{ artifacts_dir }}/node_exporter"
+    creates: "{{ artifacts_dir }}/node_exporter/{{ ne_name }}/node_exporter"
+  vars: *ne

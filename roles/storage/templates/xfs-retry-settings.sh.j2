@@ -1,0 +1,12 @@
+#!/bin/bash
+# Managed by Ansible. Make XFS report a failed drive at once instead of retrying.
+rc=0
+while read -r device mount; do
+  [[ $mount == {{ minio_mount_prefix }}* ]] || continue
+  name=$(basename "$(readlink -f "$device")")
+  echo "Setting XFS max_retries=0 on $device ($mount)"
+  for error in EIO ENOSPC default; do
+    echo 0 > "/sys/fs/xfs/$name/error/metadata/$error/max_retries" || rc=1
+  done
+done < <(findmnt -rn -t xfs -o SOURCE,TARGET)
+exit $rc

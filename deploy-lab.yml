@@ -1,0 +1,104 @@
+---
+# ansible-playbook -i inventories/lab deploy-lab.yml
+- name: Preflight
+  ansible.builtin.import_playbook: preflight.yml
+
+- name: Confirm changes and collect passwords
+  hosts: minio
+  gather_facts: false
+  any_errors_fatal: true
+  vars_prompt:
+    - name: minio_root_password
+      prompt: "MinIO root password (8+ characters)"
+      private: true
+      confirm: true
+    - name: admin_password
+      prompt: "Password for the local admin user (used only when creating it)"
+      private: true
+      confirm: true
+  tasks:
+    - name: Check passwords
+      ansible.builtin.assert:
+        that:
+          - minio_root_password | length >= 8
+          - admin_password | length >= 1
+          - "\"'\" not in minio_root_password"
+          - minio_root_user | length >= 3
+        fail_msg: >-
+          The MinIO password needs 8+ characters and no single quote, the MinIO user 3+ characters,
+          and the admin password cannot be empty.
+        quiet: true
+      run_once: true
+      no_log: "{{ hide_secrets | default(true) }}"
+
+    - name: Keep passwords for this run
+      ansible.builtin.set_fact:
+        minio_root_password: "{{ minio_root_password }}"
+        admin_password: "{{ admin_password }}"
+      no_log: true
+
+    - name: Check that the binaries are built
+      ansible.builtin.stat:
+        path: "{{ artifacts_dir }}/bin/{{ item }}"
+      loop: [minio, mc]
+      register: binaries
+      delegate_to: localhost
+      run_once: true
+
+    - name: Stop if a binary is missing
+      ansible.builtin.assert:
+        that: binaries.results | rejectattr('stat.exists') | list | length == 0
+        fail_msg: "Run scripts/build-binaries.sh first. It builds minio and mc into {{ artifacts_dir }}/bin."
+        quiet: true
+      run_once: true
+
+    - name: Confirm formatting
+      ansible.builtin.pause:
+        prompt: "{{ format_count }} disk(s) marked FORMAT above will be ERASED. Type yes to continue"
+      register: format_answer
+      run_once: true
+      vars:
+        format_count: "{{ ansible_play_hosts | map('extract', hostvars) | map(attribute='disk_plan') | map(attribute='to_format') | map('length') | sum }}"
+      when:
+        - minio_manage_disks
+        - format_count | int > 0
+        - not (minio_confirm_format | default(false) | bool)
+
+    - name: Stop unless formatting was confirmed
+      ansible.builtin.assert:
+        that: format_answer.user_input | trim == 'yes'
+        fail_msg: Not confirmed. No server was changed.
+        quiet: true
+      when: format_answer is not skipped
+      run_once: true
+
+- name: Prepare artifacts on this machine
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Generate lab TLS certificates
+      ansible.builtin.include_tasks: tasks/lab-tls.yml
+      when: minio_tls_enabled | bool
+
+    - name: Fetch node_exporter
+      ansible.builtin.include_tasks: tasks/fetch-node-exporter.yml
+      when: node_exporter_enabled
+
+- name: Configure nodes
+  hosts: minio
+  any_errors_fatal: true
+  roles:
+    - base
+    - role: storage
+      when: minio_manage_disks
+    - minio
+    - role: node_exporter
+      when: node_exporter_enabled
+
+- name: Verify cluster
+  hosts: minio
+  gather_facts: false
+  any_errors_fatal: true
+  roles:
+    - verify

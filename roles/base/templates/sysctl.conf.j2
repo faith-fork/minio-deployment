@@ -1,0 +1,4 @@
+# Managed by Ansible: MinIO lab tuning
+{% for key, value in base_sysctl.items() %}
+{{ key }} = {{ value }}
+{% endfor %}

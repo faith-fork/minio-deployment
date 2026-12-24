@@ -1,0 +1,13 @@
+# Built binaries, downloaded files, generated TLS keys
+/artifacts/
+# Real inventories hold your IPs; only the example is tracked
+/inventories/*/hosts.yml
+# Secrets
+.env
+*.key
+*.pem
+*.crt
+vault.yml
+.vault_pass*
+*.retry
+__pycache__/

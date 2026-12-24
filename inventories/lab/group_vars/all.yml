@@ -1,0 +1,35 @@
+---
+# ---- Usual settings -------------------------------------------------------
+minio_drives_per_node: 16        # drives MinIO uses per server; the rest stay spare
+minio_exclude_disks: []          # never touch these, e.g. ["/dev/sdb"]
+minio_wipe_disks: false          # true: also use unmounted disks holding old data (mkfs.xfs -f)
+
+minio_root_user: minio
+admin_user: vcslabadmin
+
+minio_tls_enabled: false         # true: https, with a lab CA generated on this machine
+minio_tls_extra_sans: []         # e.g. ["DNS:s3.lab.local", "IP:192.0.2.10"]
+
+# ---- Lab host settings ----------------------------------------------------
+lab_disable_selinux: true
+lab_disable_firewalld: true
+lab_configure_sshd: true
+sshd_ports: [22, 2222]
+lab_apply_sysctl: true
+node_exporter_enabled: true
+node_exporter_version: 1.13.1
+
+# ---- Rarely changed -------------------------------------------------------
+ansible_user: root
+minio_min_nodes: 4
+minio_api_port: 9000
+minio_console_port: 9001
+minio_label_prefix: MINIODISK
+minio_mount_prefix: /mnt/miniodisk
+minio_manage_disks: true         # false: drives are already mounted
+artifacts_dir: "{{ playbook_dir }}/artifacts"
+minio_scheme: "{{ 'https' if minio_tls_enabled | bool else 'http' }}"
+minio_layout_info: "{{ groups['minio'] | length | minio_layout(minio_drives_per_node) }}"
+minio_volumes: >-
+  {{ minio_scheme }}://{{ groups['minio'] | minio_host_pattern }}:{{ minio_api_port
+  }}{{ minio_mount_prefix }}{1...{{ minio_drives_per_node }}}/minio

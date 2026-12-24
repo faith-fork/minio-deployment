@@ -1,0 +1,45 @@
+---
+- name: Wait for every node to report a healthy cluster
+  ansible.builtin.uri:
+    url: "{{ minio_scheme }}://{{ inventory_hostname }}:{{ minio_api_port }}/minio/health/cluster"
+    ca_path: "{{ '/opt/minio/certs/CAs/ca.crt' if minio_tls_enabled | bool else omit }}"
+  register: health
+  until: health is succeeded
+  retries: 60
+  delay: 2
+
+- name: Check that services are running and enabled
+  ansible.builtin.command: "systemctl {{ item }} minio"
+  loop: [is-active, is-enabled]
+  changed_when: false
+
+- name: Compare drives with the plan, then write, read back and delete a test object
+  ansible.builtin.script: smoke-test.sh
+  environment:
+    ENDPOINT: "{{ minio_scheme }}://{{ inventory_hostname }}:{{ minio_api_port }}"
+    CA_FILE: "{{ '/opt/minio/certs/CAs/ca.crt' if minio_tls_enabled | bool else '' }}"
+    MINIO_USER: "{{ minio_root_user }}"
+    MINIO_PASS: "{{ minio_root_password }}"
+    EXPECT_DRIVES: "{{ minio_layout_info.total_drives }}"
+    EXPECT_SET_SIZE: "{{ minio_layout_info.set_size }}"
+    EXPECT_PARITY: "{{ minio_layout_info.parity }}"
+  register: smoke
+  changed_when: false
+  run_once: true
+  no_log: "{{ hide_secrets | default(true) }}"
+  ignore_errors: true
+
+- name: Report the test result
+  ansible.builtin.assert:
+    that: smoke.rc | default(1) == 0
+    fail_msg: "{{ (smoke.stdout_lines | default([])) + (smoke.stderr_lines | default([])) }}"
+    success_msg: "{{ smoke.stdout_lines | default([]) }}"
+  run_once: true
+
+- name: Show access details
+  ansible.builtin.debug:
+    msg:
+      - "S3 API:  {{ minio_scheme }}://{{ ansible_host }}:{{ minio_api_port }}"
+      - "Console: {{ minio_scheme }}://{{ ansible_host }}:{{ minio_console_port }}"
+      - "{{ 'CA certificate to trust: ' ~ artifacts_dir ~ '/tls/ca.crt' if minio_tls_enabled | bool else 'TLS is off: traffic, including S3 data, is not encrypted' }}"
+  run_once: true

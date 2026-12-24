@@ -1,0 +1,10 @@
+# cp inventories/lab-hosts.example.yml inventories/lab/hosts.yml
+# Names must match each server's hostname and be numbered consecutively.
+all:
+  children:
+    minio:
+      hosts:
+        minio01: {ansible_host: 192.0.2.11}
+        minio02: {ansible_host: 192.0.2.12}
+        minio03: {ansible_host: 192.0.2.13}
+        minio04: {ansible_host: 192.0.2.14}

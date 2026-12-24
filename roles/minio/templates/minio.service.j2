@@ -1,0 +1,27 @@
+[Unit]
+Description=MinIO
+Documentation=https://github.com/minio/minio
+Wants=network-online.target
+# Ordering only: wait for the drives at boot, but still start if one is dead
+After=network-online.target local-fs.target {% for i in range(1, minio_drives_per_node | int + 1) %}{{ (minio_mount_prefix ~ i)[1:] | replace('/', '-') }}.mount {% endfor %}
+
+AssertFileIsExecutable=/usr/local/bin/minio
+
+[Service]
+Type=notify
+WorkingDirectory=/usr/local
+User=minio-user
+Group=minio-user
+ProtectProc=invisible
+EnvironmentFile=/etc/default/minio
+ExecStart=/usr/local/bin/minio server $MINIO_OPTS $MINIO_VOLUMES
+Restart=always
+RestartSec=5
+LimitNOFILE=1048576
+TasksMax=infinity
+TimeoutStartSec=infinity
+TimeoutStopSec=120
+SendSIGKILL=no
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,109 @@
+---
+- name: Create MinIO group
+  ansible.builtin.group:
+    name: minio-user
+    system: true
+
+- name: Create MinIO service user
+  ansible.builtin.user:
+    name: minio-user
+    group: minio-user
+    system: true
+    create_home: false
+    shell: /sbin/nologin
+
+- name: Check that every drive path is a mounted filesystem
+  ansible.builtin.command: "mountpoint -q {{ minio_mount_prefix }}{{ item }}"
+  loop: "{{ range(1, minio_drives_per_node | int + 1) | list }}"
+  changed_when: false
+
+- name: Create data directories
+  ansible.builtin.file:
+    path: "{{ minio_mount_prefix }}{{ item }}/minio"
+    state: directory
+    owner: minio-user
+    group: minio-user
+    mode: "0750"
+  loop: "{{ range(1, minio_drives_per_node | int + 1) | list }}"
+
+- name: Create log directory
+  ansible.builtin.file:
+    path: /var/log/minio
+    state: directory
+    owner: minio-user
+    group: minio-user
+    mode: "0750"
+
+- name: Install MinIO server
+  ansible.builtin.copy:
+    src: "{{ artifacts_dir }}/bin/minio"
+    dest: /usr/local/bin/minio
+    mode: "0755"
+  notify: Restart minio
+
+- name: Install mc client
+  ansible.builtin.copy:
+    src: "{{ artifacts_dir }}/bin/mc"
+    dest: /usr/local/bin/mc
+    mode: "0755"
+
+- name: Create certificate directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: minio-user
+    mode: "0750"
+  loop: [/opt/minio, /opt/minio/certs, /opt/minio/certs/CAs]
+
+- name: Install TLS certificates
+  ansible.builtin.copy:
+    src: "{{ artifacts_dir }}/tls/{{ item.src }}"
+    dest: "/opt/minio/certs/{{ item.dest }}"
+    owner: root
+    group: minio-user
+    mode: "0640"
+  loop:
+    - {src: public.crt, dest: public.crt}
+    - {src: private.key, dest: private.key}
+    - {src: ca.crt, dest: CAs/ca.crt}
+  no_log: true
+  when: minio_tls_enabled | bool
+  notify: Restart minio
+
+# MinIO switches to https whenever these files exist
+- name: Remove TLS certificates when TLS is off
+  ansible.builtin.file:
+    path: "/opt/minio/certs/{{ item }}"
+    state: absent
+  loop: [public.crt, private.key]
+  when: not (minio_tls_enabled | bool)
+  notify: Restart minio
+
+- name: Write MinIO settings
+  ansible.builtin.template:
+    src: minio.env.j2
+    dest: /etc/default/minio
+    owner: root
+    group: minio-user
+    mode: "0640"
+  no_log: true
+  notify: Restart minio
+
+- name: Install MinIO service
+  ansible.builtin.template:
+    src: minio.service.j2
+    dest: /etc/systemd/system/minio.service
+    mode: "0644"
+  notify: Restart minio
+
+- name: Restart all nodes together if anything changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Start MinIO now and at boot
+  ansible.builtin.systemd:
+    name: minio
+    state: started
+    enabled: true
+    daemon_reload: true
+    no_block: true

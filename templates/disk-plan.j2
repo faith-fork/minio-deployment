@@ -1,0 +1,9 @@
+{% for d in disk_plan.drives %}
+{{ 'FORMAT' if d.action == 'format' else 'keep  ' }} {{ d.path }} {{ d.size_h }} {{ d.serial }} -> {{ d.label }} {{ d.mount }}{{ ' (WIPES ' ~ d.had ~ ')' if d.had | default('') else '' }}
+{% endfor %}
+{% for d in disk_plan.spares %}
+spare  {{ d.path }} {{ d.size_h }} {{ d.serial }}
+{% endfor %}
+{% for d in disk_plan.not_used %}
+skip   {{ d.path }} {{ d.size_h }}: {{ d.reason }}
+{% endfor %}

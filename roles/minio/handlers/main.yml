@@ -1,0 +1,7 @@
+---
+- name: Restart minio
+  ansible.builtin.systemd:
+    name: minio
+    state: restarted
+    daemon_reload: true
+    no_block: true     # nodes wait for each other while starting
