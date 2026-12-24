@@ -146,7 +146,10 @@ the other drives. To answer in advance, set `minio_allow_larger_disks` to `true`
 - Bootstrap offers to reboot all servers together, unless MinIO is running. Reboot the servers of a running
   cluster one at a time.
 - Logs: `journalctl -u minio`.
-- Tests: `python3 -m unittest discover tests`
+- Tests: `python3 -m unittest discover tests` (about 2 minutes; image files stand in for disks).
+  `tests/vm/missing_drive.py` runs everything on a throwaway virtual machine: a disk swapped after the
+  confirmation, a missing drive after an unmount and after a reboot, disk replacement, and destroy.
+- One dead drive does not stop MinIO: the server boots, and the erasure sets cover for it.
 
 ## License
 

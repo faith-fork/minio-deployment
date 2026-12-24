@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import unittest
 
+import yaml
+
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
 
@@ -42,6 +44,33 @@ class PlaybookTest(unittest.TestCase):
                            cwd=self.dir, env=dict(os.environ, ANSIBLE_NOCOLOR='1', **(env or {})), stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
         return p.returncode, ' '.join(p.stdout.split())
+
+
+class DestroyUnmanagedDisks(PlaybookTest):
+    """destroy-lab.yml with minio_manage_disks: false (M-01)"""
+    def tasks(self, *names):
+        with open(os.path.join(ROOT, 'destroy-lab.yml')) as f:
+            plays = yaml.safe_load(f)
+        found = dict((t['name'], t) for p in plays for t in p.get('tasks', []))
+        return [found[n] for n in names]
+
+    def test_skipped_plan_does_not_fail_the_loops(self):
+        tasks = self.tasks('Find MinIO drives (read-only)', 'Check that no drive has changed since it was confirmed',
+                           'Unmount and wipe MinIO drives')
+        rc, out = self.play(tasks + [{'debug': {'msg': 'drives known: {{ destroy_plan.drives is defined }}'}}],
+                            {'minio_manage_disks': False, 'existing_volumes': ''})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('drives known: False', out)
+        self.assertIn('skipped=3', out)
+
+    def test_removes_only_the_minio_folders(self):
+        for name in ('d1/minio/bucket', 'd2/minio', 'd1/other', 'd3/minio'):
+            os.makedirs(self.path(name))
+        rc, out = self.play(self.tasks("Delete data from drives this playbook does not manage"),
+                            {'minio_manage_disks': False, 'minio_mount_prefix': self.path('d'), 'minio_drives_per_node': 2})
+        self.assertEqual(rc, 0, out)
+        left = [n for n in ('d1/minio', 'd2/minio', 'd1/other', 'd3/minio') if os.path.exists(self.path(n))]
+        self.assertEqual(left, ['d1/other', 'd3/minio'])
 
 
 class CheckCluster(PlaybookTest):
