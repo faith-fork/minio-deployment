@@ -160,5 +160,5 @@
 
     - name: Finished
       ansible.builtin.debug:
-        msg: Cluster {{ minio_cluster_name }} destroyed. Run deploy-lab.yml to install it again.
+        msg: Cluster {{ minio_cluster_name }} destroyed. To install it again, run bootstrap-lab.yml, then deploy-lab.yml.
       run_once: true

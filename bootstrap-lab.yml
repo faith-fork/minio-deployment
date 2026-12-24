@@ -1,0 +1,236 @@
+---
+# Prepares the servers: local user, system settings, node_exporter, and the drives.
+# MinIO itself is installed afterwards by deploy-lab.yml.
+#   ansible-playbook -i inventories/lab bootstrap-lab.yml
+- name: Preflight
+  ansible.builtin.import_playbook: preflight.yml
+  vars:
+    stage: bootstrap     # plan with the real disk state, no preview
+
+- name: Collect answers and confirm changes
+  hosts: minio
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    unidentified: "{{ ansible_play_hosts | map('extract', hostvars) | selectattr('cluster_unidentified') | map(attribute='inventory_hostname') | list }}"
+  tasks:
+    - name: Ask for the local admin user name
+      ansible.builtin.pause:
+        prompt: >-
+          Name of the local Linux user to create on every server, with sudo rights
+          (press Enter for '{{ cluster_record.admin_user | default(admin_user) }}')
+      register: admin_name
+      run_once: true
+      when: admin_password is not defined
+
+    - name: Use that name
+      ansible.builtin.set_fact:
+        admin_user: "{{ (admin_name.user_input | default('') | trim) or (cluster_record.admin_user | default(admin_user) if admin_password is not defined else admin_user) }}"
+
+    - name: Check the user name
+      ansible.builtin.assert:
+        that:
+          - admin_user is match('^[a-z_][a-z0-9_-]{0,31}$')
+          - admin_user not in ['root', 'minio-user', 'node_exporter']
+        fail_msg: >-
+          "{{ admin_user }}" cannot be used. Use lowercase letters, digits, - and _, starting with a letter,
+          and not root, minio-user or node_exporter. No server was changed. Run the playbook again.
+        quiet: true
+      run_once: true
+
+    - name: Ask for the local admin password
+      ansible.builtin.pause:
+        prompt: "{{ item }}"
+        echo: false
+      loop:
+        - "Password for the local Linux user '{{ admin_user }}' (used only if the user does not exist yet)"
+        - "Confirm password for the local Linux user '{{ admin_user }}'"
+      register: admin_pw
+      no_log: true
+      run_once: true
+      when: admin_password is not defined
+
+    - name: Keep the password for this run
+      ansible.builtin.set_fact:
+        admin_password: "{{ admin_password | default(admin_pw.results[0].user_input | default('')) }}"
+      no_log: true
+
+    # Reports the reason without showing any password
+    - name: Check the password
+      ansible.builtin.assert:
+        that: pw_problems | length == 0
+        fail_msg: "{{ pw_problems | join(' ') }} No server was changed. Run the playbook again."
+        quiet: true
+      vars:
+        pw_problems: >-
+          {{ (['The two passwords for ' ~ admin_user ~ ' are not the same.'] if admin_pw.results | default([]) | map(attribute='user_input', default='') | unique | length > 1 else [])
+             + (['The password for ' ~ admin_user ~ ' cannot be empty.'] if admin_password | length < 1 else []) }}
+      run_once: true
+
+    - name: Confirm taking over servers without a cluster ID
+      ansible.builtin.pause:
+        prompt: >-
+          MinIO without a cluster ID is on {{ unidentified | join(', ') }}. Continuing makes these servers part of
+          cluster "{{ minio_cluster_name }}", and deploy-lab.yml then replaces their MinIO settings.
+          Type the cluster name ({{ minio_cluster_name }}) to continue
+      register: adopt_answer
+      run_once: true
+      when:
+        - unidentified | length > 0
+        - not (minio_adopt | default(false) | bool)
+
+    - name: Stop unless the takeover was confirmed
+      ansible.builtin.assert:
+        that: adopt_answer.user_input | trim == minio_cluster_name
+        fail_msg: Not confirmed. No server was changed.
+        quiet: true
+      when: adopt_answer is not skipped
+      run_once: true
+
+    - name: Confirm formatting
+      ansible.builtin.pause:
+        prompt: "Cluster {{ minio_cluster_name }}: {{ format_count }} disk(s) marked FORMAT above will be ERASED. Type yes to continue"
+      register: format_answer
+      run_once: true
+      vars:
+        format_count: "{{ ansible_play_hosts | map('extract', hostvars) | map(attribute='disk_plan') | map(attribute='to_format') | map('length') | sum }}"
+      when:
+        - minio_manage_disks
+        - format_count | int > 0
+        - not (minio_confirm_format | default(false) | bool)
+
+    - name: Stop unless formatting was confirmed
+      ansible.builtin.assert:
+        that: format_answer.user_input | trim == 'yes'
+        fail_msg: Not confirmed. No server was changed.
+        quiet: true
+      when: format_answer is not skipped
+      run_once: true
+
+- name: Fetch node_exporter to this machine
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Fetch node_exporter
+      ansible.builtin.include_tasks: tasks/fetch-node-exporter.yml
+      when: node_exporter_enabled
+
+- name: Record cluster identity
+  hosts: minio
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Reuse the cluster ID, or create one
+      ansible.builtin.set_fact:
+        cluster_id: "{{ existing_ids | first | default(lookup('password', '/dev/null chars=hexdigits length=32') | lower, true) }}"
+      vars:
+        existing_ids: >-
+          {{ ((ansible_play_hosts | map('extract', hostvars, 'cluster_mark') | list) + [cluster_record])
+             | selectattr('id', 'defined') | map(attribute='id') | unique | list }}
+      run_once: true
+
+    - name: Create the cluster folder on this machine
+      ansible.builtin.file:
+        path: "{{ cluster_artifacts_dir }}"
+        state: directory
+        mode: "0700"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Record the cluster on this machine
+      ansible.builtin.copy:
+        dest: "{{ cluster_record_file }}"
+        content: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'nodes': groups['minio'] | map('extract', hostvars, 'ansible_host') | list, 'admin_user': admin_user} | to_nice_json }}\n"
+        mode: "0600"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Record the cluster on each server
+      ansible.builtin.copy:
+        dest: "{{ cluster_id_file }}"
+        content: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'drives': minio_drives_per_node | int} | to_nice_json }}\n"
+        mode: "0644"
+
+    - name: Use the new record for the rest of this run
+      ansible.builtin.set_fact:
+        cluster_mark: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'drives': minio_drives_per_node | int} }}"
+
+# Drives come last, so nothing is formatted if an earlier step fails
+- name: Prepare servers
+  hosts: minio
+  any_errors_fatal: true
+  roles:
+    - base
+    - role: node_exporter
+      when: node_exporter_enabled
+    - role: storage
+      when: minio_manage_disks
+
+- name: Check the result and offer a reboot
+  hosts: minio
+  any_errors_fatal: true
+  vars:
+    minio_running: "{{ ansible_play_hosts | map('extract', hostvars) | selectattr('minio_state', 'equalto', 'active') | list | length > 0 }}"
+  tasks:
+    - name: Check what is in place
+      ansible.builtin.import_tasks: tasks/check-bootstrap.yml
+
+    - name: Stop if something is missing
+      ansible.builtin.assert:
+        that: bootstrap_state in ['reboot', 'done']
+        fail_msg: "Bootstrap is incomplete: {{ bootstrap_missing | join('; ') }}"
+        quiet: true
+
+    - name: Note whether a reboot is useful
+      ansible.builtin.set_fact:
+        want_reboot: "{{ bootstrap_state == 'reboot' or fstab is changed }}"
+
+    # Never offered while MinIO runs: rebooting all servers together would stop the cluster.
+    # Without a terminal: -e minio_reboot=true or false
+    - name: Ask whether to reboot
+      ansible.builtin.pause:
+        prompt: >-
+          Bootstrap is finished. Reboot ALL {{ ansible_play_hosts | length }} servers now?
+          This turns SELinux off fully and proves that the drives mount at boot.
+          Type yes to reboot, or press Enter to do it later
+      register: reboot_answer
+      run_once: true
+      when:
+        - ansible_play_hosts | map('extract', hostvars, 'want_reboot') | select | list | length > 0
+        - not minio_running
+        - minio_reboot is not defined
+
+    - name: Reboot and wait for the servers
+      ansible.builtin.reboot:
+        reboot_timeout: 900
+        boot_time_command: "{{ lab_boot_time_command | default(omit) }}"
+      register: rebooted
+      when:
+        - not minio_running
+        - minio_reboot | default((reboot_answer.user_input | default('')) | trim == 'yes') | bool
+
+    - name: Read the server state after the reboot
+      ansible.builtin.setup:
+      when: rebooted is changed
+
+    - name: Check what is in place after the reboot
+      ansible.builtin.include_tasks: tasks/check-bootstrap.yml
+      when: rebooted is changed
+
+    - name: Stop if the reboot undid something
+      ansible.builtin.assert:
+        that: bootstrap_state == 'done'
+        fail_msg: "After the reboot: {{ bootstrap_missing | join('; ') or 'SELinux is still on' }}"
+        quiet: true
+      when: rebooted is changed
+
+    - name: Finished
+      ansible.builtin.debug:
+        msg: >-
+          Bootstrap of {{ minio_cluster_name }} is finished.
+          {{ 'Reboot these servers' ~ (' ONE AT A TIME, because MinIO is running' if minio_running else '') ~ ', then run deploy-lab.yml: ' ~ waiting | join(', ')
+             if waiting else 'Next: deploy-lab.yml.' }}
+      vars:
+        waiting: "{{ ansible_play_hosts | map('extract', hostvars) | selectattr('bootstrap_state', 'equalto', 'reboot') | map(attribute='inventory_hostname') | list }}"
+      run_once: true

@@ -20,11 +20,18 @@ cp inventories/lab-hosts.example.yml inventories/lab/hosts.yml
 #    On servers that already run another MinIO it shows a preview
 ansible-playbook -i inventories/lab preflight.yml
 
-# 4. Deploy. Asks where the MinIO RPM is, for passwords, and for "yes" before formatting
+# 4. Prepare the servers: local user, system settings, node_exporter, drives.
+#    Asks for "yes" before formatting, and offers a reboot at the end
+ansible-playbook -i inventories/lab bootstrap-lab.yml
+
+# 5. Install MinIO. Asks where the RPM is and for the MinIO password. Never formats a disk
 ansible-playbook -i inventories/lab deploy-lab.yml
 ```
 
-Running step 4 again is safe: drives already labelled `MINIODISK<n>` are kept, not formatted.
+Steps 4 and 5 repeat the checks of step 3 and can be run again. Bootstrap keeps drives already
+labelled `MINIODISK<n>`. Deploy also changes the version or settings of a running cluster; it stops if a
+server is not bootstrapped, a drive is not mounted, or a reboot is still needed. After replacing a
+failed disk, run bootstrap, then deploy.
 
 ## Hostnames
 
@@ -73,7 +80,7 @@ vi inventories/lab-b/hosts.yml            # that cluster's IPs
 ansible-playbook -i inventories/lab-b preflight.yml
 ```
 
-Deploy writes the cluster name and ID to `/etc/minio-cluster.json` on every server and records it
+Bootstrap writes the cluster name and ID to `/etc/minio-cluster.json` on every server and records it
 in `artifacts/clusters/<name>/`. Every playbook then stops, without changes, if a server belongs to
 another cluster, if two clusters share a name, or if more than one inventory is selected.
 MinIO servers without an ID, such as hand-built ones, need an extra confirmation.
@@ -82,6 +89,7 @@ MinIO servers without an ID, such as hand-built ones, need an extra confirmation
 
 ```bash
 ansible-playbook -i inventories/lab destroy-lab.yml   # PERMANENTLY deletes all objects
+ansible-playbook -i inventories/lab bootstrap-lab.yml
 ansible-playbook -i inventories/lab deploy-lab.yml
 ```
 
@@ -95,7 +103,7 @@ ports, SELinux and firewalld state. All nodes must be reachable.
 
 By default (`minio_drives_per_node: auto`) each pool uses the drive count that gives the most usable
 space on its smallest server; on a tie it uses fewer drives. For example, 4 servers with 18 drives
-use 16 and keep 2 spare. The count is saved on the servers at deployment and never recalculated. The plan never
+use 16 and keep 2 spare. The count is saved on the servers by bootstrap and never recalculated. The plan never
 selects a disk that is mounted, partitioned, or part of LVM/RAID. A disk holding old data is
 refused unless `minio_wipe_disks: true`. Use `minio_exclude_disks` to protect specific disks.
 
@@ -123,13 +131,13 @@ the other drives. To answer in advance, set `minio_allow_larger_disks` to `true`
   source you trust.
 - If a broken package repo stops an install, the playbook asks which repos to ignore and tries again.
   To answer in advance: `-e minio_ignore_repos=name1,name2`. The servers' repo files are not changed.
-
 - Passwords are prompted for and not stored on this machine. Enter the same MinIO password on
   later runs: a different one changes it and restarts the cluster.
 - Plain HTTP is the default. For HTTPS set `minio_tls_enabled: true`, or add
   `-e minio_tls_enabled=true` on every run. This creates a lab CA in `artifacts/clusters/<name>/tls` (not in git):
   back up `ca.key`, and trust `ca.crt` on clients. Switching restarts the cluster.
-- Reboot once after the first run to finish disabling SELinux.
+- Bootstrap offers to reboot all servers together, unless MinIO is running. Reboot the servers of a running
+  cluster one at a time.
 - Logs: `journalctl -u minio`.
 - Tests: `python3 -m unittest discover tests`
 

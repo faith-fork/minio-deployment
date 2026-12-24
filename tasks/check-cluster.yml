@@ -1,6 +1,7 @@
 ---
 # Read-only. Needs found_drives: MinIO-labelled drives on this server.
-# Sets cluster_mark (this server's ID file) and cluster_unidentified
+# Sets cluster_mark (this server's ID file),
+# minio_installed, and cluster_unidentified
 # (MinIO is present, but no ID file says which cluster it belongs to).
 - name: Look for the cluster ID file and an existing MinIO
   ansible.builtin.stat:
@@ -20,6 +21,7 @@
 - name: Note which cluster this server belongs to
   ansible.builtin.set_fact:
     cluster_mark: "{{ (cluster_id_content.content | b64decode | from_json) if cluster_files.results[0].stat.exists else {} }}"
+    minio_installed: "{{ cluster_files.results[2].stat.exists }}"
     cluster_unidentified: >-
       {{ not cluster_files.results[0].stat.exists and
          (found_drives | length > 0 or minio_state == 'active' or cluster_files.results[1:] | selectattr('stat.exists') | list | length > 0) }}

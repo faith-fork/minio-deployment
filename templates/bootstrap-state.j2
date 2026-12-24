@@ -1,0 +1,10 @@
+{% for h in ansible_play_hosts %}
+{% set v = hostvars[h] %}
+{% if v.bootstrap_state == 'none' %}
+{{ h }}: not bootstrapped
+{% elif v.bootstrap_state == 'incomplete' %}
+{{ h }}: bootstrap is incomplete: {{ v.bootstrap_missing | join('; ') }}
+{% elif v.bootstrap_state == 'reboot' %}
+{{ h }}: needs a reboot to finish turning SELinux off
+{% endif %}
+{% endfor %}

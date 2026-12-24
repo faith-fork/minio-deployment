@@ -11,7 +11,7 @@ minio_exclude_disks: []          # never touch these, e.g. ["/dev/sdb"]
 minio_wipe_disks: false          # true: also use unmounted disks holding old data (mkfs.xfs -f)
 
 minio_root_user: minio
-admin_user: labadmin             # suggested name; deploy asks for it
+admin_user: labadmin             # suggested name; bootstrap asks for it
 
 minio_tls_enabled: false         # true: https, with a lab CA generated on this machine
 minio_tls_extra_sans: []         # e.g. ["DNS:s3.lab.local", "IP:192.0.2.10"]

@@ -1,9 +1,11 @@
 ---
-# ansible-playbook -i inventories/lab deploy-lab.yml
+# Installs MinIO, or changes its version or settings, on servers prepared by bootstrap-lab.yml.
+# Never formats a disk.
+#   ansible-playbook -i inventories/lab deploy-lab.yml
 - name: Preflight
   ansible.builtin.import_playbook: preflight.yml
   vars:
-    deploying: true      # plan with the real disk state, no preview
+    stage: deploy        # stops unless every server is bootstrapped
 
 - name: Choose the MinIO package
   hosts: localhost
@@ -20,83 +22,17 @@
           - "From: {{ minio_source.file }}"
           - "SHA256 of the minio program: {{ minio_source.sha256 }}"
 
-- name: Confirm changes and collect passwords
+- name: Collect the MinIO password and check the servers
   hosts: minio
   gather_facts: false
   any_errors_fatal: true
-  vars:
-    unidentified: "{{ ansible_play_hosts | map('extract', hostvars) | selectattr('cluster_unidentified') | map(attribute='inventory_hostname') | list }}"
   tasks:
-    # Skipped when the password is given as an extra variable, for example from Ansible Vault
-    - name: Ask for the MinIO root password
-      ansible.builtin.pause:
-        prompt: "{{ item }}"
-        echo: false
-      loop:
-        - "Password for the MinIO root user '{{ minio_root_user }}' (8+ characters)"
-        - "Confirm password for the MinIO root user '{{ minio_root_user }}'"
-      register: root_pw
-      no_log: true
-      run_once: true
-      when: minio_root_password is not defined
-
-    - name: Ask for the local admin user name
-      ansible.builtin.pause:
-        prompt: >-
-          Name of the local Linux user to create on every server, with sudo rights
-          (press Enter for '{{ admin_user }}')
-      register: admin_name
-      run_once: true
-      when: admin_password is not defined
-
-    - name: Use that name
-      ansible.builtin.set_fact:
-        admin_user: "{{ (admin_name.user_input | default('') | trim) or admin_user }}"
-
-    - name: Check the user name
-      ansible.builtin.assert:
-        that:
-          - admin_user is match('^[a-z_][a-z0-9_-]{0,31}$')
-          - admin_user not in ['root', 'minio-user', 'node_exporter']
-        fail_msg: >-
-          "{{ admin_user }}" cannot be used. Use lowercase letters, digits, - and _, starting with a letter,
-          and not root, minio-user or node_exporter. No server was changed. Run the playbook again.
-        quiet: true
-      run_once: true
-
-    - name: Ask for the local admin password
-      ansible.builtin.pause:
-        prompt: "{{ item }}"
-        echo: false
-      loop:
-        - "Password for the local Linux user '{{ admin_user }}' (used only if the user does not exist yet)"
-        - "Confirm password for the local Linux user '{{ admin_user }}'"
-      register: admin_pw
-      no_log: true
-      run_once: true
-      when: admin_password is not defined
-
-    - name: Keep passwords for this run
-      ansible.builtin.set_fact:
-        minio_root_password: "{{ minio_root_password | default(root_pw.results[0].user_input | default('')) }}"
-        admin_password: "{{ admin_password | default(admin_pw.results[0].user_input | default('')) }}"
-      no_log: true
-
-    # Reports the reason without showing any password
-    - name: Check passwords
-      ansible.builtin.assert:
-        that: pw_problems | length == 0
-        fail_msg: "{{ pw_problems | join(' ') }} No server was changed. Run the playbook again."
-        quiet: true
-      vars:
-        pw_problems: >-
-          {{ (['The two MinIO passwords are not the same.'] if root_pw.results | default([]) | map(attribute='user_input', default='') | unique | length > 1 else [])
-             + (['The two passwords for ' ~ admin_user ~ ' are not the same.'] if admin_pw.results | default([]) | map(attribute='user_input', default='') | unique | length > 1 else [])
-             + (['The MinIO password needs 8 or more characters.'] if minio_root_password | length < 8 else [])
-             + (["The MinIO password cannot contain a single quote."] if "'" in minio_root_password else [])
-             + (['The MinIO user name needs 3 or more characters.'] if minio_root_user | length < 3 else [])
-             + (['The password for ' ~ admin_user ~ ' cannot be empty.'] if admin_password | length < 1 else []) }}
-      run_once: true
+    - name: Look up every node name
+      ansible.builtin.command: "getent ahostsv4 {{ minio_pools.aliases[item] | default(item) }}"
+      loop: "{{ groups['minio'] }}"
+      register: resolved
+      changed_when: false
+      failed_when: hostvars[item].ansible_host not in resolved.stdout
 
     - name: Look for the mc client
       ansible.builtin.stat:
@@ -114,47 +50,39 @@
         quiet: true
       run_once: true
 
-    - name: Confirm taking over servers without a cluster ID
+    # Skipped when the password is given as an extra variable, for example from Ansible Vault
+    - name: Ask for the MinIO root password
       ansible.builtin.pause:
-        prompt: >-
-          MinIO without a cluster ID is on {{ unidentified | join(', ') }}. Deploying makes these servers part of
-          cluster "{{ minio_cluster_name }}" and replaces their MinIO settings.
-          Type the cluster name ({{ minio_cluster_name }}) to continue
-      register: adopt_answer
+        prompt: "{{ item }}"
+        echo: false
+      loop:
+        - "Password for the MinIO root user '{{ minio_root_user }}' (8+ characters)"
+        - "Confirm password for the MinIO root user '{{ minio_root_user }}'"
+      register: root_pw
+      no_log: true
       run_once: true
-      when:
-        - unidentified | length > 0
-        - not (minio_adopt | default(false) | bool)
+      when: minio_root_password is not defined
 
-    - name: Stop unless the takeover was confirmed
+    - name: Keep the password for this run
+      ansible.builtin.set_fact:
+        minio_root_password: "{{ minio_root_password | default(root_pw.results[0].user_input | default('')) }}"
+      no_log: true
+
+    # Reports the reason without showing any password
+    - name: Check the password
       ansible.builtin.assert:
-        that: adopt_answer.user_input | trim == minio_cluster_name
-        fail_msg: Not confirmed. No server was changed.
+        that: pw_problems | length == 0
+        fail_msg: "{{ pw_problems | join(' ') }} No server was changed. Run the playbook again."
         quiet: true
-      when: adopt_answer is not skipped
-      run_once: true
-
-    - name: Confirm formatting
-      ansible.builtin.pause:
-        prompt: "Cluster {{ minio_cluster_name }}: {{ format_count }} disk(s) marked FORMAT above will be ERASED. Type yes to continue"
-      register: format_answer
-      run_once: true
       vars:
-        format_count: "{{ ansible_play_hosts | map('extract', hostvars) | map(attribute='disk_plan') | map(attribute='to_format') | map('length') | sum }}"
-      when:
-        - minio_manage_disks
-        - format_count | int > 0
-        - not (minio_confirm_format | default(false) | bool)
-
-    - name: Stop unless formatting was confirmed
-      ansible.builtin.assert:
-        that: format_answer.user_input | trim == 'yes'
-        fail_msg: Not confirmed. No server was changed.
-        quiet: true
-      when: format_answer is not skipped
+        pw_problems: >-
+          {{ (['The two MinIO passwords are not the same.'] if root_pw.results | default([]) | map(attribute='user_input', default='') | unique | length > 1 else [])
+             + (['The MinIO password needs 8 or more characters.'] if minio_root_password | length < 8 else [])
+             + (["The MinIO password cannot contain a single quote."] if "'" in minio_root_password else [])
+             + (['The MinIO user name needs 3 or more characters.'] if minio_root_user | length < 3 else []) }}
       run_once: true
 
-- name: Prepare artifacts on this machine
+- name: Create TLS certificates on this machine
   hosts: localhost
   connection: local
   gather_facts: false
@@ -163,56 +91,11 @@
       ansible.builtin.include_tasks: tasks/lab-tls.yml
       when: minio_tls_enabled | bool
 
-    - name: Fetch node_exporter
-      ansible.builtin.include_tasks: tasks/fetch-node-exporter.yml
-      when: node_exporter_enabled
-
-- name: Record cluster identity
-  hosts: minio
-  gather_facts: false
-  any_errors_fatal: true
-  tasks:
-    - name: Reuse the cluster ID, or create one
-      ansible.builtin.set_fact:
-        cluster_id: "{{ existing_ids | first | default(lookup('password', '/dev/null chars=hexdigits length=32') | lower, true) }}"
-      vars:
-        existing_ids: >-
-          {{ ((ansible_play_hosts | map('extract', hostvars, 'cluster_mark') | list) + [cluster_record])
-             | selectattr('id', 'defined') | map(attribute='id') | unique | list }}
-      run_once: true
-
-    - name: Create the cluster folder on this machine
-      ansible.builtin.file:
-        path: "{{ cluster_artifacts_dir }}"
-        state: directory
-        mode: "0700"
-      delegate_to: localhost
-      run_once: true
-
-    - name: Record the cluster on this machine
-      ansible.builtin.copy:
-        dest: "{{ cluster_record_file }}"
-        content: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'nodes': groups['minio'] | map('extract', hostvars, 'ansible_host') | list} | to_nice_json }}\n"
-        mode: "0600"
-      delegate_to: localhost
-      run_once: true
-
-    - name: Record the cluster on each server
-      ansible.builtin.copy:
-        dest: "{{ cluster_id_file }}"
-        content: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'drives': minio_drives_per_node | int} | to_nice_json }}\n"
-        mode: "0644"
-
-- name: Configure nodes
+- name: Install and configure MinIO
   hosts: minio
   any_errors_fatal: true
   roles:
-    - base
-    - role: storage
-      when: minio_manage_disks
     - minio
-    - role: node_exporter
-      when: node_exporter_enabled
 
 - name: Verify cluster
   hosts: minio

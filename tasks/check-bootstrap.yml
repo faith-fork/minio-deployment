@@ -1,0 +1,39 @@
+---
+# Read-only. Compares the server with what bootstrap-lab.yml sets up. Needs cluster_mark and facts.
+# Sets bootstrap_missing (what is not in place) and bootstrap_state: none, incomplete, reboot or done.
+- name: Look for what bootstrap sets up
+  ansible.builtin.shell: |
+    for i in $(seq 1 {{ cluster_mark.drives | default(0) | int }}); do
+      m="{{ minio_mount_prefix }}$i"; l="{{ minio_label_prefix }}$i"
+      if ! mountpoint -q "$m"; then echo "$m is not mounted"; continue; fi
+    {% if minio_manage_disks %}
+      [ "$(findmnt -n -o LABEL --mountpoint "$m" | tail -1)" = "$l" ] || echo "$m does not hold the drive labelled $l"
+      grep -qE "^LABEL=$l[[:space:]]" /etc/fstab || echo "$m is not in /etc/fstab"
+    {% endif %}
+    done
+    grep -q 'BEGIN MINIO CLUSTER (Ansible)' /etc/hosts || echo "server names are not in /etc/hosts"
+    {% if minio_manage_disks %}
+    [ -x /usr/local/sbin/minio-xfs-retry-settings.sh ] || echo "the XFS retry script is not installed"
+    {% endif %}
+    {% if lab_apply_sysctl %}
+    [ -f /etc/sysctl.d/99-zz-minio.conf ] || echo "kernel settings are not in place"
+    {% endif %}
+    {% if lab_disable_firewalld %}
+    ! systemctl is-active -q firewalld || echo "firewalld is running"
+    {% endif %}
+    exit 0
+  register: bootstrap_look
+  changed_when: false
+  when: cluster_mark.drives is defined
+
+- name: Note the bootstrap state
+  ansible.builtin.set_fact:
+    bootstrap_missing: "{{ missing }}"
+    bootstrap_state: >-
+      {{ 'none' if cluster_mark.drives is not defined else 'incomplete' if missing | length > 0
+         else 'reboot' if selinux_on else 'done' }}
+  vars:
+    selinux_on: "{{ (lab_disable_selinux | bool) and ansible_selinux.status | default('') == 'enabled' }}"
+    missing: >-
+      {{ (bootstrap_look.stdout_lines | default([]))
+         + (['SELinux is not turned off'] if selinux_on and ansible_selinux.config_mode | default('') != 'disabled' else []) }}

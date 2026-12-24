@@ -35,7 +35,7 @@
         wipe: "{{ minio_wipe_disks }}"
         exclude: "{{ minio_exclude_disks }}"
         data_paths: "{{ (existing_volumes | minio_volume_info).paths }}"
-        assume_wiped: "{{ not (deploying | default(false) | bool) }}"
+        assume_wiped: "{{ stage is not defined }}"
       register: disk_probe
       when: minio_manage_disks
 
@@ -43,6 +43,24 @@
       ansible.builtin.import_tasks: tasks/check-cluster.yml
       vars:
         found_drives: "{{ disk_probe.drives | default([]) | selectattr('action', 'equalto', 'keep') | list }}"
+
+    - name: Check how far bootstrap got
+      ansible.builtin.import_tasks: tasks/check-bootstrap.yml
+
+    # Only with deploy-lab.yml, before any question is asked
+    - name: Stop if the servers are not ready for MinIO
+      ansible.builtin.assert:
+        that: not_ready | length == 0
+        fail_msg: |-
+          These servers are not ready for MinIO. Nothing was changed.
+          {{ lookup('template', 'templates/bootstrap-state.j2') | trim }}
+          {{ 'Run bootstrap-lab.yml first. Drives that are already prepared are kept.' if not_ready | reject('equalto', 'reboot') | list
+             else 'Reboot them, then run deploy-lab.yml again. If MinIO is running, reboot one at a time.' }}
+        quiet: true
+      vars:
+        not_ready: "{{ ansible_play_hosts | map('extract', hostvars, 'bootstrap_state') | reject('equalto', 'done') | list }}"
+      run_once: true
+      when: stage | default('') == 'deploy'
 
     - name: Show usable drives on each server
       ansible.builtin.debug:
@@ -137,7 +155,7 @@
         exclude: "{{ minio_exclude_disks }}"
         data_paths: "{{ (existing_volumes | minio_volume_info).paths }}"
         allow_larger: "{{ use_larger_disks }}"
-        assume_wiped: "{{ not (deploying | default(false) | bool) }}"
+        assume_wiped: "{{ stage is not defined }}"
       register: disk_plan
       when: minio_manage_disks
 

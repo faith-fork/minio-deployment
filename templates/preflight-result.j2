@@ -1,14 +1,26 @@
 {% set all = ansible_play_hosts | map('extract', hostvars) | list %}
 {% set preview = all | selectattr('disk_plan.preview', 'defined') | selectattr('disk_plan.preview') | map(attribute='inventory_hostname') | list %}
 {% set old = all | selectattr('cluster_unidentified') | map(attribute='inventory_hostname') | list %}
-{% if preview %}
+{% set states = all | map(attribute='bootstrap_state') | unique | list %}
+{% set installed = all | selectattr('minio_installed') | list %}
+{% set stopped = installed | rejectattr('minio_state', 'equalto', 'active') | map(attribute='inventory_hostname') | list %}
 ALL CHECKS PASSED. Nothing was changed.
+{% if preview %}
 PREVIEW ONLY: an existing MinIO uses the disks on {{ preview | join(', ') }}.
 The plan above shows a new installation after that cluster is destroyed.
-deploy-lab.yml refuses to run until then. destroy-lab.yml PERMANENTLY deletes the existing data.
+bootstrap-lab.yml refuses to run until then. destroy-lab.yml PERMANENTLY deletes the existing data.
 {% elif old %}
-ALL CHECKS PASSED. Nothing was changed.
-MinIO is already on {{ old | join(', ') }}. deploy-lab.yml asks before taking it over and keeps its labelled drives.
+MinIO is already on {{ old | join(', ') }}. bootstrap-lab.yml asks before taking it over and keeps its labelled drives.
+{% elif states == ['none'] %}
+Ready for bootstrap-lab.yml.
+{% elif 'none' in states or 'incomplete' in states %}
+Bootstrap is not finished. Run bootstrap-lab.yml again: drives that are already prepared are kept.
+{{ lookup('template', 'templates/bootstrap-state.j2') | trim }}
+{% elif 'reboot' in states %}
+Already bootstrapped, but reboot these servers before deploy-lab.yml{{ ', one at a time because MinIO is installed' if installed }}:
+{{ lookup('template', 'templates/bootstrap-state.j2') | trim }}
+{% elif installed | length == all | length %}
+MinIO is already installed{{ ', but not running on ' ~ stopped | join(', ') if stopped }}. Run deploy-lab.yml to change its version or settings.
 {% else %}
-ALL CHECKS PASSED. Nothing was changed. Ready for deploy-lab.yml.
+Already bootstrapped. Ready for deploy-lab.yml.
 {% endif %}
