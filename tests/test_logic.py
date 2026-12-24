@@ -41,6 +41,36 @@ class Disks(unittest.TestCase):
         self.assertIn('existing data', p['not_used'][0]['reason'])
         self.assertEqual(plan(disks, 2, wipe=True)['errors'], [])
 
+    def test_protected_contents_refused_with_and_without_wipe(self):
+        kinds = ['LVM2_member', 'linux_raid_member', 'isw_raid_member', 'ddf_raid_member', 'crypto_LUKS', 'zfs_member',
+                 'btrfs', 'swap', 'ceph_bluestore', 'drbd', 'gpt', 'xfs_external_log', 'conflicting signatures', 'never heard of']
+        for kind in kinds:
+            for key in ('fstype', 'signature', 'signatures'):   # whichever tool finds it
+                d = disk('sdb', **{key: [kind] if key == 'signatures' else kind})
+                for wipe in (False, True):
+                    p = plan([d], 1, wipe=wipe)
+                    self.assertEqual((p['to_format'], p['usable']), ([], 0), (kind, key, wipe))
+                    self.assertIn('protected', p['not_used'][0]['reason'])
+
+    def test_ambiguous_and_unreadable_refused_with_and_without_wipe(self):
+        for d in (disk('sdb', fstype='xfs', signature='ext4'), disk('sdb', fstype='xfs', signatures=['ext4', 'xfs']),
+                  disk('sdb', fstype='xfs', signatures=['linux_raid_member', 'xfs']), disk('sdb', unreadable='I/O error'),
+                  disk('sdb', fstype='xfs', unreadable='blkid rc=4')):
+            for wipe in (False, True):
+                self.assertEqual(plan([d], 1, wipe=wipe)['to_format'], [], (d, wipe))
+
+    def test_wipe_accepts_only_old_plain_filesystems(self):
+        for kind in ('xfs', 'ext2', 'ext3', 'ext4'):
+            d = disk('sdb', fstype=kind, signature=kind, signatures=[kind])
+            self.assertEqual(plan([d], 1)['to_format'], [])
+            self.assertEqual([x['had'] for x in plan([d], 1, wipe=True)['to_format']], [kind])
+
+    def test_labelled_drive_with_a_second_signature_is_an_error(self):
+        d = disk('sdb', fstype='xfs', label='MINIODISK1', signatures=['linux_raid_member', 'xfs'])
+        self.assertIn('also holds linux_raid_member', plan([d], 1)['errors'][0])
+        p = plan([d], 1, existing_only=True)
+        self.assertTrue(p['errors'] and not p['drives'])
+
     def test_stale_lsblk_signature_refused(self):
         self.assertTrue(plan([disk('sdb', signature='ext4')], 1)['errors'])
 

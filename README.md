@@ -107,7 +107,9 @@ By default (`minio_drives_per_node: auto`) each pool uses the drive count that g
 space on its smallest server; on a tie it uses fewer drives. For example, 4 servers with 18 drives
 use 16 and keep 2 spare. The count is saved on the servers by bootstrap and never recalculated. The plan never
 selects a disk that is mounted, partitioned, or part of LVM/RAID. A disk holding old data is
-refused unless `minio_wipe_disks: true`. Use `minio_exclude_disks` to protect specific disks.
+refused unless `minio_wipe_disks: true`, which allows only an old xfs, ext2, ext3 or ext4 filesystem. Disks
+with RAID, LVM, LUKS, ZFS or any other content, several signatures, or unreadable metadata are always
+refused; to use one, clear it yourself first. Raw data without any signature cannot be recognised. Use `minio_exclude_disks` to protect specific disks.
 
 | Nodes | Drives per node | Set size | Usable | Nodes down (read / write) |
 |---|---|---|---|---|

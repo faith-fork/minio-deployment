@@ -10,7 +10,7 @@ options:
   drives: {type: int, required: true, description: Drives MinIO will use on this node}
   label_prefix: {type: str, default: MINIODISK}
   mount_prefix: {type: str, default: /mnt/miniodisk}
-  wipe: {type: bool, default: false, description: Allow unmounted, unpartitioned disks with old data}
+  wipe: {type: bool, default: false, description: 'Allow unused disks that hold an old xfs, ext2, ext3 or ext4 filesystem, and nothing else'}
   exclude: {type: list, elements: str, default: [], description: Device paths never to use}
   min_size_gb: {type: int, default: 1}
   data_paths: {type: list, elements: str, default: [], description: Paths of an existing MinIO. Used by existing_only and assume_wiped}
@@ -27,6 +27,9 @@ from collections import Counter
 
 from ansible.module_utils.basic import AnsibleModule
 
+# The only contents that wipe may overwrite. Everything else is refused, known or not:
+# RAID, LVM, LUKS, ZFS, btrfs, swap, Ceph, several signatures at once, unreadable metadata.
+WIPEABLE = ('xfs', 'ext2', 'ext3', 'ext4')
 COLUMNS = 'NAME,PATH,KNAME,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINT,RO,RM,PTTYPE,SERIAL'
 
 
@@ -48,10 +51,17 @@ def all_mounts(devices):
     return out
 
 
+def contents(d):
+    """Everything found on the disk, by any tool, sorted. Empty for a blank disk."""
+    found = set(d.get('signatures') or [])
+    found.update(x for x in (d.get('fstype'), d.get('signature')) if x)
+    return sorted(found)
+
+
 def make_plan(disks, drives, label_prefix, mount_prefix, wipe=False, exclude=(), min_size=0,
               existing_only=False, data_paths=(), assume_wiped=False,
               allow_larger=False):
-    """disks: lsblk dicts, plus optional 'signature' (blkid) and 'holders'."""
+    """disks: lsblk dicts, plus optional 'signature' (blkid), 'signatures' (wipefs), 'unreadable' and 'holders'."""
     keep, blank, skipped, errors = {}, [], [], []
     in_use = set()  # mount points that hold an existing MinIO's data
     if existing_only or assume_wiped:
@@ -81,16 +91,25 @@ def make_plan(disks, drives, label_prefix, mount_prefix, wipe=False, exclude=(),
             skip('partitioned or in use (OS, LVM, RAID or multipath)')
             continue
 
+        found = contents(d)
+        if d.get('unreadable'):
+            skip('cannot be read safely: %s' % d['unreadable'])
+            continue
+
         match = label_re.match(d.get('label') or '')
+        if match and fstype == 'xfs' and found != ['xfs']:
+            errors.append('%s is labelled %s but also holds %s' % (d['path'], d['label'], ', '.join(x for x in found if x != 'xfs')))
+            continue
         ours = match and d.get('mountpoint') == '%s%s' % (mount_prefix, match.group(1))
         if assume_wiped and d.get('mountpoint') in in_use and not ours:
             blank.append(dict(info, action='format', had='', preview=True))
             continue
         if existing_only and d.get('mountpoint') in in_use:
-            if fstype == 'xfs':
+            if found == ['xfs']:
                 current.append(dict(info, action='keep', mount=d['mountpoint']))
             else:
-                errors.append('%s at %s holds MinIO data but is %s, not xfs' % (d['path'], d['mountpoint'], fstype))
+                errors.append('%s at %s holds MinIO data but is %s, not plain xfs'
+                              % (d['path'], d['mountpoint'], ', '.join(found) or 'unknown'))
             continue
 
         if match and fstype == 'xfs':
@@ -115,10 +134,14 @@ def make_plan(disks, drives, label_prefix, mount_prefix, wipe=False, exclude=(),
             skip('removable')
         elif size < min_size:
             skip('smaller than minimum size')
-        elif fstype and not wipe:
-            skip('contains existing data (%s)' % fstype)
+        elif [x for x in found if x not in WIPEABLE]:
+            skip('protected, holds %s: never formatted, even with minio_wipe_disks' % ', '.join(found))
+        elif len(found) > 1:
+            skip('ambiguous, holds %s: never formatted, even with minio_wipe_disks' % ', '.join(found))
+        elif found and not wipe:
+            skip('contains existing data (%s)' % found[0])
         else:
-            blank.append(dict(info, action='format', had=fstype or ''))
+            blank.append(dict(info, action='format', had=found[0] if found else ''))
 
     if existing_only:
         found = [dict(keep[i], index=i, label='%s%d' % (label_prefix, i), mount='%s%d' % (mount_prefix, i))
@@ -156,6 +179,57 @@ def make_plan(disks, drives, label_prefix, mount_prefix, wipe=False, exclude=(),
             'to_format': [x for x in drives_out if x['action'] == 'format']}
 
 
+def read_error(path, size):
+    """blkid reports a disk it cannot read as blank, so read both ends ourselves"""
+    try:
+        with open(path, 'rb') as f:
+            for offset in (0, max(0, int(size or 0) - 65536)):
+                f.seek(offset)
+                if not f.read(65536):
+                    return 'no data at offset %d' % offset
+    except (IOError, OSError) as e:
+        return str(e)
+    return ''
+
+
+def probe_disks(run):
+    """lsblk output, plus what blkid and wipefs find on the disk itself: lsblk's data can be stale.
+
+    A tool that fails, or prints something unexpected, makes the disk 'unreadable'.
+    """
+    rc, out, err = run(['lsblk', '-J', '-b', '-o', COLUMNS])
+    if rc != 0:
+        raise RuntimeError('lsblk failed: %s' % err.strip())
+    disks = json.loads(out)['blockdevices']
+    for d in disks:
+        if d.get('type') != 'disk':
+            continue
+        holders = '/sys/block/%s/holders' % d['kname']
+        d['holders'] = os.listdir(holders) if os.path.isdir(holders) else []
+        d['unreadable'] = read_error(d['path'], d.get('size'))
+        if d['unreadable']:
+            continue
+        rc, out, err = run(['blkid', '-p', '-o', 'export', d['path']])
+        tags = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+        if rc == 8:
+            d['signature'] = 'conflicting signatures'
+        elif rc == 0 and (tags.get('TYPE') or tags.get('PTTYPE')):
+            d['signature'] = tags.get('TYPE')
+            d['pttype'] = d.get('pttype') or tags.get('PTTYPE')
+            d['label'] = tags.get('LABEL') or d.get('label')
+            d['fstype'] = tags.get('TYPE') or d.get('fstype')
+        elif rc != 2:
+            d['unreadable'] = 'blkid rc=%d %s' % (rc, (err or out).strip())
+        # Lists every signature, also those that blkid leaves out
+        rc, out, err = run(['wipefs', '--no-act', '--parsable', d['path']])
+        lines = [x.split(',') for x in out.splitlines() if x.strip() and not x.startswith('#')]
+        if rc != 0 or [x for x in lines if len(x) < 4 or not x[-1].strip()]:
+            d['unreadable'] = d['unreadable'] or 'wipefs rc=%d %s' % (rc, (err or out).strip())
+        else:
+            d['signatures'] = sorted(set(x[-1].strip() for x in lines))
+    return disks
+
+
 def main():
     module = AnsibleModule(argument_spec=dict(
         drives=dict(type='int', required=True),
@@ -171,26 +245,10 @@ def main():
     ), supports_check_mode=True)
     p = module.params
 
-    out = module.run_command(['lsblk', '-J', '-b', '-o', COLUMNS], check_rc=True)[1]
-    disks = json.loads(out)['blockdevices']
-    for d in disks:
-        if d.get('type') != 'disk':
-            continue
-        holders = '/sys/block/%s/holders' % d['kname']
-        d['holders'] = os.listdir(holders) if os.path.isdir(holders) else []
-        # Probe the disk itself: the udev data behind lsblk can be stale.
-        rc, probe, err = module.run_command(['blkid', '-p', '-o', 'export', d['path']])
-        if rc == 8:
-            d['signature'] = 'conflicting signatures'
-        elif rc == 0:
-            tags = dict(line.split('=', 1) for line in probe.splitlines() if '=' in line)
-            d['signature'] = tags.get('TYPE') or tags.get('PTTYPE')
-            d['pttype'] = d.get('pttype') or tags.get('PTTYPE')
-            d['label'] = tags.get('LABEL') or d.get('label')
-            d['fstype'] = tags.get('TYPE') or d.get('fstype')
-        elif rc != 2:
-            d['signature'] = 'unreadable: blkid rc=%d' % rc
-
+    try:
+        disks = probe_disks(module.run_command)
+    except (RuntimeError, ValueError, KeyError) as e:
+        module.fail_json(msg='Cannot list the disks: %s' % e)
     exclude = set(p['exclude']) | set(os.path.realpath(x) for x in p['exclude'])
     module.exit_json(changed=False, **make_plan(
         disks, p['drives'], p['label_prefix'], p['mount_prefix'],

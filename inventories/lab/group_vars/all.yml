@@ -8,7 +8,7 @@ minio_cluster_name: lab
 # or one per pool in group_vars/pool1.yml, group_vars/pool2.yml
 minio_drives_per_node: auto
 minio_exclude_disks: []          # never touch these, e.g. ["/dev/sdb"]
-minio_wipe_disks: false          # true: also use unmounted disks holding old data (mkfs.xfs -f)
+minio_wipe_disks: false          # true: also use unmounted disks holding an old xfs or ext filesystem
 
 minio_root_user: minio
 admin_user: labadmin             # suggested name; bootstrap asks for it

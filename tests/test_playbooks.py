@@ -101,5 +101,100 @@ class CheckCluster(PlaybookTest):
 
 
 
+TOOLS = ('blkid', 'wipefs', 'mkfs.xfs', 'mkfs.ext4', 'mkswap')
+
+
+@unittest.skipUnless(all(shutil.which(t) for t in TOOLS), 'needs ' + ', '.join(TOOLS))
+class DiskTest(PlaybookTest):
+    """Image files stand in for disks. Only lsblk is replaced; blkid, wipefs and mkfs are the real tools."""
+    def setUp(self):
+        super(DiskTest, self).setUp()
+        os.makedirs(self.path('bin'))
+        self.disks = {}
+        with open(self.path('bin/lsblk'), 'w') as f:
+            f.write('#!/bin/sh\ncat "%s"\n' % self.path('lsblk.json'))
+        os.chmod(self.path('bin/lsblk'), stat.S_IRWXU)
+        self.env = {'PATH': self.path('bin') + os.pathsep + os.environ['PATH']}
+
+    def disk(self, name, mb=320, make=None, write=(), **facts):
+        """make: command that prepares the image. write: (offset, bytes) pairs"""
+        path = self.path(name)
+        with open(path, 'wb') as f:
+            f.truncate(mb * 1024 ** 2)
+            for offset, data in write:
+                f.seek(offset)
+                f.write(data)
+        if make:
+            subprocess.run(make + [path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.disks[name] = dict({'name': name, 'kname': 'zz-' + name, 'path': path, 'type': 'disk', 'size': mb * 1024 ** 2,
+                                 'serial': 'serial-' + name}, **facts)
+        self.lsblk()
+        return path
+
+    def lsblk(self):
+        with open(self.path('lsblk.json'), 'w') as f:
+            json.dump({'blockdevices': list(self.disks.values())}, f)
+
+    def plan(self, **args):
+        args = dict({'drives': 1, 'min_size_gb': 0}, **args)
+        rc, out = self.play([{'minio_disk_plan': args, 'register': 'p'},
+                             {'copy': {'content': '{{ p | to_json }}', 'dest': self.path('plan.json')}}], env=self.env)
+        self.assertEqual(rc, 0, out)
+        with open(self.path('plan.json')) as f:
+            return json.load(f)
+
+
+# Superblocks written by hand, so that the tests need neither mdadm nor lvm nor cryptsetup
+LVM = [(512, b'LABELONE' + b'\1'.ljust(8, b'\0') + b'\0' * 4 + b'\x20\0\0\0' + b'LVM2 001' + b'A' * 32)]
+# version 1.2: magic, major version, name and layout fields, then super_offset (8 sectors) at byte 144
+MDRAID = [(4096, (b'\xfc\x4e\x2b\xa9\1\0\0\0'.ljust(16, b'\0') + b'R' * 16).ljust(144, b'\0') + b'\x08'.ljust(8, b'\0'))]
+LUKS = [(0, b'LUKS\xba\xbe\0\1')]
+
+
+class DiskContents(DiskTest):
+    def test_real_signatures(self):
+        self.disk('blank')
+        self.disk('xfs', make=['mkfs.xfs', '-q'])
+        self.disk('ext4', make=['mkfs.ext4', '-q', '-F'])
+        self.disk('swap', make=['mkswap'])
+        self.disk('lvm', write=LVM)
+        self.disk('luks', write=LUKS)
+        self.disk('mdraid', write=MDRAID)
+        self.disk('gone')
+        os.remove(self.path('gone'))
+        with open(self.disk('mixed', make=['mkfs.xfs', '-q']), 'r+b') as f:     # xfs, and an LVM label behind it
+            f.seek(LVM[0][0])
+            f.write(LVM[0][1])
+        for wipe, usable in ((False, ['blank']), (True, ['blank', 'ext4', 'xfs'])):
+            p = self.plan(drives=len(usable), wipe=wipe)
+            self.assertEqual(sorted(os.path.basename(d['path']) for d in p['to_format']), usable)
+            self.assertEqual((p['spares'], p['errors']), ([], []))
+            why = dict((os.path.basename(d['path']), d['reason']) for d in p['not_used'])
+            for name, text in (('swap', 'swap'), ('lvm', 'LVM2_member'), ('luks', 'crypto_LUKS'), ('mdraid', 'linux_raid_member'),
+                               ('gone', 'cannot be read'), ('mixed', 'LVM2_member, xfs')):
+                self.assertIn(text, why[name])
+
+    def test_failing_tools_make_a_disk_unusable(self):
+        self.disk('blank')
+        for tool, body in (('blkid', 'exit 4'), ('blkid', 'exit 0'), ('wipefs', 'exit 1'), ('wipefs', 'echo garbage'),
+                           ('wipefs', 'echo 0x0,,,')):
+            with open(self.path('bin', tool), 'w') as f:
+                f.write('#!/bin/sh\n%s\n' % body)
+            os.chmod(self.path('bin', tool), stat.S_IRWXU)
+            p = self.plan(wipe=True)
+            os.remove(self.path('bin', tool))
+            self.assertEqual(p['to_format'], [], (tool, body))
+            self.assertIn('cannot be read', p['not_used'][0]['reason'])
+
+    def test_bad_lsblk_output_stops(self):
+        self.disk('blank')
+        for text in ('', 'garbage', '{}', '{"blockdevices": [{"name": "x"'):
+            with open(self.path('lsblk.json'), 'w') as f:
+                f.write(text)
+            rc, out = self.play([{'minio_disk_plan': {'drives': 1}}], env=self.env)
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn('Cannot list the disks', out)
+
+
 if __name__ == '__main__':
     unittest.main()
