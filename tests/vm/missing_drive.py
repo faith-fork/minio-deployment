@@ -36,9 +36,10 @@ def check(ok, text):
 
 
 class VM:
-    name = 'minio-vm-test'
+    tools = 'minio-vm-test'     # container image with QEMU
 
     def __init__(self, work, image, port):
+        self.name = '%s-%d' % (self.tools, port)
         self.work, self.port, self.key = work, port, os.path.join(work, 'key')
         os.makedirs(work)
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', self.key], check=True)
@@ -47,11 +48,13 @@ class VM:
         self.write('user-data', '#cloud-config\nhostname: vm1\ndisable_root: false\nusers: [{name: root, ssh_authorized_keys: ["%s"]}]\n' % pub)
         self.write('meta-data', 'instance-id: vm1\nlocal-hostname: vm1\n')
         self.write('Dockerfile', QEMU)
-        subprocess.run(['docker', 'build', '-q', '-t', self.name, work], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(['docker', 'build', '-q', '-t', self.tools, work], check=True, stdout=subprocess.DEVNULL)
         shutil.copy(image, os.path.join(work, 'os.qcow2'))
         self.tool('xorriso -as mkisofs -quiet -V cidata -J -r -o /w/seed.iso /w/user-data /w/meta-data 2>/dev/null')
         os.makedirs(os.path.join(work, 'inv'))
-        proxy = "-i %s -o ProxyCommand='nc 127.0.0.1 %d' -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" % (self.key, port)
+        # Every VM has the address 10.0.2.15, so without its own ControlPath, Ansible could reuse another VM's connection
+        proxy = ("-i %s -o ProxyCommand='nc 127.0.0.1 %d' -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "
+                 "-o ControlPath=%s/ssh") % (self.key, port, work)
         self.write('inv/hosts.yml', json.dumps({'all': {'children': {'minio': {'hosts': {'vm1': {
             'ansible_host': '10.0.2.15', 'ansible_ssh_extra_args': proxy}}}}}}))
         os.makedirs(os.path.join(work, 'inv/group_vars'))
@@ -62,7 +65,7 @@ class VM:
             f.write(text)
 
     def tool(self, command):
-        subprocess.run(['docker', 'run', '--rm', '-v', self.work + ':/w', self.name, 'sh', '-c', command], check=True)
+        subprocess.run(['docker', 'run', '--rm', '-v', self.work + ':/w', self.tools, 'sh', '-c', command], check=True)
 
     def new_disk(self, serial):
         with open(os.path.join(self.work, serial + '.img'), 'wb') as f:
@@ -73,7 +76,7 @@ class VM:
         accel = ['-accel', 'kvm', '-cpu', 'host'] if os.path.exists('/dev/kvm') else ['-accel', 'tcg,thread=multi', '-cpu', 'max']
         cmd = ['docker', 'run', '-d', '--rm', '--name', self.name, '-v', self.work + ':/w', '-p', '127.0.0.1:%d:2222' % self.port]
         cmd += ['--device', '/dev/kvm'] if os.path.exists('/dev/kvm') else []
-        cmd += [self.name, '/usr/libexec/qemu-kvm', '-machine', 'q35'] + accel + ['-smp', '8', '-m', '1536', '-display', 'none',
+        cmd += [self.tools, '/usr/libexec/qemu-kvm', '-machine', 'q35'] + accel + ['-smp', '8', '-m', '1536', '-display', 'none',
                 '-serial', 'file:/w/console.log', '-qmp', 'unix:/w/qmp,server=on,wait=off',
                 '-netdev', 'user,id=n,hostfwd=tcp:0.0.0.0:2222-:22', '-device', 'virtio-net-pci,netdev=n',
                 '-drive', 'file=/w/os.qcow2,if=none,id=os', '-device', 'virtio-blk-pci,drive=os,bootindex=1',
@@ -123,10 +126,10 @@ class VM:
             time.sleep(3)
         return False
 
-    def play(self, name, during=None, extra=None):
+    def play(self, name, during=None, extra=None, folder=ROOT):
         """during: (text, function): call the function once when the text appears"""
         log = os.path.join(self.work, 'log-%s-%d.txt' % (name, time.time()))
-        p = subprocess.Popen(['ansible-playbook', '-i', os.path.join(self.work, 'inv'), name + '.yml', '-e',
+        p = subprocess.Popen(['ansible-playbook', '-i', os.path.join(self.work, 'inv'), os.path.join(folder, name + '.yml'), '-e',
                               json.dumps(dict(VARS, cluster_artifacts_dir=os.path.join(self.work, 'cluster'), **(extra or {})))], cwd=ROOT,
                              env=dict(os.environ, ANSIBLE_NOCOLOR='1', PYTHONUNBUFFERED='1'), stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
@@ -167,12 +170,16 @@ def works_without_drive_3(vm, name):
     check(vm.ssh('find /mnt/miniodisk3 -mindepth 1') == '', 'the unmounted directory is empty')
 
 
-def main():
-    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def arguments(description):
+    a = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument('--image', required=True)
     a.add_argument('--work', required=True, help='new folder, kept afterwards for inspection')
     a.add_argument('--port', type=int, default=22422)
-    a = a.parse_args()
+    return a.parse_args()
+
+
+def main():
+    a = arguments(__doc__)
     vm = VM(os.path.realpath(a.work), a.image, a.port)
     for serial in ('A1', 'A2', 'A3', 'A4', 'SWAPPED', 'NEW3'):
         vm.new_disk(serial)

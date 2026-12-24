@@ -149,6 +149,7 @@ the other drives. To answer in advance, set `minio_allow_larger_disks` to `true`
 - Tests: `python3 -m unittest discover tests` (about 2 minutes; image files stand in for disks).
   `tests/vm/missing_drive.py` runs everything on a throwaway virtual machine: a disk swapped after the
   confirmation, a missing drive after an unmount and after a reboot, disk replacement, and destroy.
+  `tests/vm/swap_during_write.py` swaps a disk between the last check and the write.
 - One dead drive does not stop MinIO: the server boots, and the erasure sets cover for it.
 
 ## License

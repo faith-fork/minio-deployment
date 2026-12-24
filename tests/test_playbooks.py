@@ -310,6 +310,32 @@ class DiskChangesAfterConfirmation(DiskTest):
                 self.assertIn('Refusing to verify', out)
                 self.assertEqual(self.head('sdb'), seen['sdb'])
 
+    def test_replaced_between_the_last_check_and_the_write(self):
+        """mkfs.xfs and wipefs -a are wrapped: another disk takes over the path right before the real tool starts"""
+        for tool, tasks, options in (('mkfs.xfs', self.FORMAT, {}), ('wipefs', self.WIPE, {'existing_only': True})):
+            with self.subTest(tool=tool):
+                self.disks = {}
+                make = ['mkfs.xfs', '-q', '-L']
+                for i, name in enumerate(('sdb', 'sdc'), 1):
+                    self.disk(name, self.MB, make=make + ['MINIODISK%d' % i] if tool == 'wipefs' else None)
+                other, moved, old = self.path('other'), self.path('moved'), self.path('sdb')
+                with open(other, 'wb') as f:
+                    f.truncate(self.MB * 1024 ** 2)
+                subprocess.run(make + ['PRECIOUS', other], check=True, stdout=subprocess.DEVNULL)
+                before = self.head('other')
+                with open(self.path('bin', tool), 'w') as f:
+                    f.write('#!/bin/sh\ncase " $* " in *" -a "*|*" -L "*) [ -e "%s" ] || { mv "%s" "%s"; mv "%s" "%s"; };; esac\n'
+                            'exec %s "$@"\n' % (moved, old, moved, other, old, shutil.which(tool)))
+                os.chmod(self.path('bin', tool), stat.S_IRWXU)
+                self.run_after(lambda: None, tasks, **options)
+                os.remove(self.path('bin', tool))
+                self.assertTrue(os.path.exists(moved), 'the disk was not replaced')
+                self.assertEqual(self.head('sdb'), before, 'the other disk was written to')
+                # the confirmed disk is the one that was written
+                rc = subprocess.call(['blkid', '-p', moved], stdout=subprocess.DEVNULL)
+                self.assertEqual(rc, 0 if tool == 'mkfs.xfs' else 2)
+                os.remove(moved)
+
 
 if __name__ == '__main__':
     unittest.main()

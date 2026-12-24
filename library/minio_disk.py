@@ -27,9 +27,12 @@ options:
   existing_only: {type: bool, default: false, description: Only list drives that already carry a MinIO label}
 '''
 
+import fcntl
 import json
 import os
 import re
+import stat
+import struct
 
 from collections import Counter
 
@@ -38,6 +41,7 @@ from ansible.module_utils.basic import AnsibleModule
 # The only contents that wipe may overwrite. Everything else is refused, known or not:
 # RAID, LVM, LUKS, ZFS, btrfs, swap, Ceph, several signatures at once, unreadable metadata.
 WIPEABLE = ('xfs', 'ext2', 'ext3', 'ext4')
+BLKGETDISKSEQ = 0x80081280      # linux/fs.h
 COLUMNS = 'NAME,PATH,KNAME,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINT,RO,RM,PTTYPE,SERIAL,WWN,MODEL'
 
 
@@ -311,15 +315,36 @@ def probe_disks(run):
     return disks
 
 
+def not_the_checked_disk(held, d):
+    """Reasons why the open file is not the disk d from probe_disks. Empty list: it is."""
+    mine, now = os.fstat(held.fileno()), os.stat(d['path'])
+    if (mine.st_dev, mine.st_ino, mine.st_rdev) != (now.st_dev, now.st_ino, now.st_rdev):
+        return ['%s now leads to another device' % d['path']]
+    if not stat.S_ISBLK(mine.st_mode):
+        return []
+    if read_line('/sys/block/%s/dev' % d['kname']) != '%d:%d' % (os.major(mine.st_rdev), os.minor(mine.st_rdev)):
+        return ['%s is not the device that was opened' % d['path']]
+    seq = d['identity']['diskseq']
+    if seq and struct.unpack('=Q', fcntl.ioctl(held, BLKGETDISKSEQ, b'\0' * 8))[0] != int(seq):
+        return ['%s was replaced after it was opened' % d['path']]
+    return []
+
+
 def write_disk(module, p):
-    """verify, format or wipe one planned disk. Fails without writing if anything differs from the plan."""
+    """verify, format or wipe one planned disk. Fails without writing if anything differs from the plan.
+
+    The disk is opened once, before the check, and stays open until the write is finished. mkfs.xfs and
+    wipefs get that open file, not the path, so a path that leads elsewhere by then does not matter.
+    They open it again by its device number, which the kernel gives to no other disk while the first
+    one is open: after a swap they fail instead of finding the new disk. tests/vm/swap_during_write.py
+    checks that on real kernel devices.
+    """
     op, expect = p['operation'], p['expect'] or {}
     if not expect.get('path') or 'label' not in expect or 'mount' not in expect:
         module.fail_json(msg='expect must be one entry of the plan')
     path = expect['path']
     refused = 'Refusing to %s %s: %%s. Nothing was written to it.' % (op, path)
     try:
-        # Kept open until the end: while a disk is open, the kernel does not give its name to another one
         held = open(path, 'rb')
     except (IOError, OSError) as e:
         module.fail_json(msg=refused % e)
@@ -329,6 +354,10 @@ def write_disk(module, p):
         module.fail_json(msg=refused % ('cannot list the disks: %s' % e))
     exclude = set(p['exclude']) | set(os.path.realpath(x) for x in p['exclude'])
     reasons = why_not(op, expect, disks, p['label_prefix'], p['mount_prefix'], p['wipe'], exclude, p['min_size_gb'] * 1024 ** 3)
+    try:
+        reasons = reasons or not_the_checked_disk(held, [d for d in disks if d['path'] == path][0])
+    except (IOError, OSError) as e:
+        reasons = [str(e)]
     if reasons:
         module.fail_json(msg=refused % '; '.join(reasons))
     if op == 'verify' or module.check_mode:
@@ -336,11 +365,12 @@ def write_disk(module, p):
 
     if op == 'format':
         # Without -f, mkfs.xfs itself also refuses a disk that already holds data
-        cmd = ['mkfs.xfs'] + (['-f'] if expect.get('had') else []) + ['-L', expect['label'], path]
+        cmd = ['mkfs.xfs'] + (['-f'] if expect.get('had') else []) + ['-L', expect['label']]
     else:
-        cmd = ['wipefs', '-a', path]      # also refuses by itself if the disk is still in use
-    rc, out, err = module.run_command(cmd)
+        cmd = ['wipefs', '-a']      # also refuses by itself if the disk is still in use
+    rc, out, err = module.run_command(cmd + ['/proc/self/fd/%d' % held.fileno()], pass_fds=[held.fileno()])
     held.close()
+    cmd.append(path)
     if rc != 0:
         module.fail_json(msg='%s failed: %s' % (' '.join(cmd), (err or out).strip()), cmd=cmd, rc=rc)
     module.exit_json(changed=True, cmd=cmd)
