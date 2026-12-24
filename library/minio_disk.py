@@ -70,6 +70,14 @@ def contents(d):
     return sorted(found)
 
 
+def disagreement(d):
+    """lsblk, blkid and wipefs must all find the same, or all nothing. Returns '' or what each one found."""
+    seen = d.get('seen') or {}
+    if len(set(seen.values())) < 2:
+        return ''
+    return 'the tools disagree (%s)' % ', '.join('%s: %s' % (t, seen[t] or 'nothing') for t in sorted(seen))
+
+
 def hardware_id(d):
     return d.get('wwn') or d.get('serial') or ''
 
@@ -107,6 +115,8 @@ def why_not(operation, expect, disks, label_prefix, mount_prefix, wipe=False, ex
                for k in sorted(set(want) | set(have)) if str(want.get(k, '')) != str(have.get(k, ''))]
     if d.get('unreadable'):
         reasons.append('it cannot be read: %s' % d['unreadable'])
+    if disagreement(d):
+        reasons.append(disagreement(d))
 
     if operation == 'format':
         if expect.get('action') != 'format' or expect.get('preview'):
@@ -221,6 +231,8 @@ def make_plan(disks, drives, label_prefix, mount_prefix, wipe=False, exclude=(),
             skip('protected, holds %s: never formatted, even with minio_wipe_disks' % ', '.join(found))
         elif len(found) > 1:
             skip('ambiguous, holds %s: never formatted, even with minio_wipe_disks' % ', '.join(found))
+        elif disagreement(d):
+            skip(disagreement(d) + ': never formatted, even with minio_wipe_disks')
         elif found and not wipe:
             skip('contains existing data (%s)' % found[0])
         else:
@@ -279,6 +291,7 @@ def probe_disks(run):
     """lsblk output, plus what blkid and wipefs find on the disk itself: lsblk's data can be stale.
 
     A tool that fails, or prints something unexpected, makes the disk 'unreadable'.
+    'seen' keeps what each tool found, to compare them.
     """
     rc, out, err = run(['lsblk', '-J', '-b', '-o', COLUMNS])
     if rc != 0:
@@ -293,6 +306,7 @@ def probe_disks(run):
         d['unreadable'] = read_error(d['path'], d.get('size'))
         if d['unreadable']:
             continue
+        d['seen'] = {'lsblk': d.get('fstype') or ''}
         rc, out, err = run(['blkid', '-p', '-o', 'export', d['path']])
         tags = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
         if rc == 8:
@@ -305,6 +319,7 @@ def probe_disks(run):
             d['identity']['fs_uuid'] = tags.get('UUID') or ''
         elif rc != 2:
             d['unreadable'] = 'blkid rc=%d %s' % (rc, (err or out).strip())
+        d['seen']['blkid'] = d.get('signature') or ''
         # Lists every signature, also those that blkid leaves out
         rc, out, err = run(['wipefs', '--no-act', '--parsable', d['path']])
         lines = [x.split(',') for x in out.splitlines() if x.strip() and not x.startswith('#')]
@@ -312,6 +327,7 @@ def probe_disks(run):
             d['unreadable'] = d['unreadable'] or 'wipefs rc=%d %s' % (rc, (err or out).strip())
         else:
             d['signatures'] = sorted(set(x[-1].strip() for x in lines))
+            d['seen']['wipefs'] = ', '.join(d['signatures'])
     return disks
 
 

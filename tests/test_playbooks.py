@@ -170,8 +170,14 @@ class DiskTest(PlaybookTest):
         return path
 
     def lsblk(self):
+        """Every disk shows the filesystem that the real lsblk would show, unless a test sets 'lsblk_says'"""
+        out = []
+        for d in self.disks.values():
+            p = subprocess.run(['blkid', '-p', '-o', 'value', '-s', 'TYPE', d['path']], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, universal_newlines=True)
+            out.append(dict(d, fstype=d.get('lsblk_says', p.stdout.strip()) or None))
         with open(self.path('lsblk.json'), 'w') as f:
-            json.dump({'blockdevices': list(self.disks.values())}, f)
+            json.dump({'blockdevices': out}, f)
 
     def plan(self, **args):
         args = dict({'drives': 1, 'min_size_gb': 0}, **args)
@@ -223,6 +229,30 @@ class DiskContents(DiskTest):
             os.remove(self.path('bin', tool))
             self.assertEqual(p['to_format'], [], (tool, body))
             self.assertIn('cannot be read', p['not_used'][0]['reason'])
+
+    def test_tools_that_disagree(self):
+        """One tool sees an old filesystem that the others do not, or misses one that they see: refused, also with wipe"""
+        for make in (['mkfs.xfs', '-q'], ['mkfs.ext4', '-q', '-F']):
+            kind = make[0].split('.')[1]
+            for tool, says, real in (('blkid', 'exit 2', True), ('wipefs', 'exit 0', True), ('lsblk', '', True),
+                                     ('blkid', 'echo TYPE=' + kind, False), ('wipefs', 'echo 0x0,,,' + kind, False),
+                                     ('lsblk', kind, False)):
+                with self.subTest(kind=kind, tool=tool, real=real):
+                    self.disks = {}
+                    self.disk('sdb', make=make if real else None, **({'lsblk_says': says} if tool == 'lsblk' else {}))
+                    if tool != 'lsblk':
+                        with open(self.path('bin', tool), 'w') as f:
+                            f.write('#!/bin/sh\n%s\n' % says)
+                        os.chmod(self.path('bin', tool), stat.S_IRWXU)
+                    plans = [self.plan(wipe=wipe) for wipe in (False, True)]
+                    if tool != 'lsblk':
+                        os.remove(self.path('bin', tool))
+                    for p in plans:
+                        self.assertEqual((p['to_format'], p['usable']), ([], 0))
+                        self.assertIn('the tools disagree', p['not_used'][0]['reason'])
+        self.disks = {}
+        self.disk('sdb', make=['mkfs.xfs', '-q'])       # all three agree
+        self.assertEqual(len(self.plan(wipe=True)['to_format']), 1)
 
     def test_bad_lsblk_output_stops(self):
         self.disk('blank')
@@ -299,6 +329,7 @@ class DiskChangesAfterConfirmation(DiskTest):
         def another_filesystem():       # same name, size, serial number and label
             subprocess.run(['mkfs.xfs', '-q', '-f', '-L', 'MINIODISK1', self.path('sdb')], check=True)
         for name, change in {'replaced': lambda: self.disks['sdb'].update(serial='another'),
+                             'tools disagree': lambda: self.disks['sdb'].update(lsblk_says=''),
                              'new filesystem': another_filesystem}.items():
             with self.subTest(change=name):
                 self.disks = {}

@@ -118,6 +118,19 @@ class Disks(unittest.TestCase):
             self.assertEqual(plan([d], 1)['to_format'], [])
             self.assertEqual([x['had'] for x in plan([d], 1, wipe=True)['to_format']], [kind])
 
+    def test_tools_that_disagree_are_refused_with_and_without_wipe(self):
+        def seen(lsblk, blkid, wipefs):
+            return disk('sdb', fstype=blkid or lsblk or None, signature=blkid or None, signatures=[wipefs] if wipefs else [],
+                        seen={'lsblk': lsblk, 'blkid': blkid, 'wipefs': wipefs})
+        for kind in ('xfs', 'ext2', 'ext3', 'ext4'):
+            for tools in ((kind, '', ''), ('', kind, ''), ('', '', kind), (kind, kind, ''), (kind, '', kind), ('', kind, kind)):
+                for wipe in (False, True):
+                    p = plan([seen(*tools)], 1, wipe=wipe)
+                    self.assertEqual((p['to_format'], p['usable']), ([], 0), (tools, wipe))
+                    self.assertIn('the tools disagree', p['not_used'][0]['reason'])
+            self.assertEqual(plan([seen(kind, kind, kind)], 1, wipe=True)['usable'], 1)
+        self.assertEqual(plan([seen('', '', '')], 1)['usable'], 1)
+
     def test_labelled_drive_with_a_second_signature_is_an_error(self):
         d = disk('sdb', fstype='xfs', label='MINIODISK1', signatures=['linux_raid_member', 'xfs'])
         self.assertIn('also holds linux_raid_member', plan([d], 1)['errors'][0])

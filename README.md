@@ -109,7 +109,7 @@ use 16 and keep 2 spare. The count is saved on the servers by bootstrap and neve
 selects a disk that is mounted, partitioned, or part of LVM/RAID. A disk holding old data is
 refused unless `minio_wipe_disks: true`, which allows only an old xfs, ext2, ext3 or ext4 filesystem. Disks
 with RAID, LVM, LUKS, ZFS or any other content, several signatures, or unreadable metadata are always
-refused; to use one, clear it yourself first. Raw data without any signature cannot be recognised.
+refused, and so are disks on which `lsblk`, `blkid` and `wipefs` do not all find the same; to use one, clear it yourself first. Raw data without any signature cannot be recognised.
 Right before formatting or wiping, each disk is checked again and must still have the same WWN, serial number,
 size and contents as in the plan. A disk without a WWN, serial number or kernel sequence number is not used; on
 VMware, set `disk.EnableUUID`. Use `minio_exclude_disks` to protect specific disks.
