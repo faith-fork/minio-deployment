@@ -117,6 +117,15 @@ class CheckCluster(PlaybookTest):
         self.refused(self.check(['alpha', 'bravo', 'db7'], servers=False, volumes=volumes, env=env),
                      'lab-pool1-node4 (192.0.2.4) is not in the inventory')
 
+    def test_unresolved_alias_that_was_never_recorded(self):
+        volumes = 'http://lab-pool1-node{1...%d}:9000/mnt/miniodisk{1...4}/minio'
+        rc, out = self.check(self.IPS, volumes=volumes % 4)
+        self.assertEqual(rc, 0, out)
+        other = 'http://lab-pool1-node99:9000/mnt/miniodisk{1...4}/minio'
+        for destroying in (False, True):
+            self.refused(self.check(self.IPS, volumes=volumes % 3 + ' ' + other, destroying=destroying),
+                         'cannot tell which servers these are: lab-pool1-node99')
+
     def test_unexpected_and_limited(self):
         self.refused(self.check(list(self.IPS) + ['extra']), 'extra (192.0.2.9) is in the inventory but not part')
         self.refused(self.check(self.IPS, args=['--limit', 'alpha,bravo,db7']), 'leaves out zulu')

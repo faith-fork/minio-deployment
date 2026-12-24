@@ -94,6 +94,11 @@ def _members(groups):
     return [(g, list(groups[g])) for g in names], problems
 
 
+def _aliases(cluster, pool, hosts):
+    """Generated names for one pool: {hostname: alias}"""
+    return dict((h, '%s-%s-node%d' % (cluster, pool, i)) for i, h in enumerate(sorted(hosts), 1))
+
+
 def best_drives(nodes, available, parity=None):
     """Drives per node giving the most usable capacity; on a tie, fewer drives and more spares"""
     best = None
@@ -226,9 +231,8 @@ def minio_pools(groups, hostvars, cluster, allow_mixed=False):
             continue
         pattern = _single_pattern(hosts)
         if not pattern and allow_mixed:
-            prefix = '%s-%s-node' % (cluster, name)
-            pattern = '%s{1...%d}' % (prefix, len(hosts))
-            aliases.update((h, '%s%d' % (prefix, i)) for i, h in enumerate(sorted(hosts), 1))
+            pattern = '%s-%s-node{1...%d}' % (cluster, name, len(hosts))
+            aliases.update(_aliases(cluster, name, hosts))
         elif not pattern:
             problems.append(where + hostname_problem(hosts))
             continue
@@ -308,7 +312,7 @@ def minio_membership(groups, hostvars, record, selected, cluster):
     lacks, or that cannot be matched to it) and problems (everything else).
     """
     inventory = minio_servers(groups, hostvars)
-    missing, problems, verified = [], [], False
+    missing, problems, proven = [], [], False
 
     left_out = sorted(set(groups['minio']) - set(selected))
     if left_out:
@@ -333,11 +337,19 @@ def minio_membership(groups, hostvars, record, selected, cluster):
             continue
         missing += result[0]
         problems += result[1]
-        verified = verified or not (result[0] or result[1])
+        # Aliases follow from names and pools, so a record with IPs only does not prove them
+        if data.get('servers') and all(v.get('pool') for v in data['servers'].values()) and not (result[0] or result[1]):
+            proven = True
 
     names = dict((h.lower(), h) for h in inventory)
     by_ip = dict((v['ip'], h) for h, v in inventory.items())
     alias = re.compile('^%s-pool[0-9]+-node[0-9]+$' % re.escape(cluster))
+    # A generated alias proves nothing by itself. If it no longer resolves, it is accepted only as the
+    # exact alias of a recorded server, and only if a record matches the whole inventory.
+    recorded = {}
+    if proven and not (missing or problems):
+        for pool, hosts in _members(groups)[0]:
+            recorded.update((a, h) for h, a in _aliases(cluster, pool, hosts).items())
     any_volumes = False
     for h in sorted(selected):
         volume_hosts = minio_volume_info(hostvars[h].get('existing_volumes') or '')['hosts']
@@ -352,6 +364,8 @@ def minio_membership(groups, hostvars, record, selected, cluster):
                                % (h, v, ', '.join(found), inventory[server]['ip']))
                 continue
             server = server or next((by_ip[ip] for ip in found if ip in by_ip), None)
+            if not server and not found:
+                server = recorded.get(v)
             if server:
                 matched.setdefault(server, []).append(v)
             elif not found and alias.match(v):
@@ -361,12 +375,9 @@ def minio_membership(groups, hostvars, record, selected, cluster):
                                % (h, v, ' (%s)' % ', '.join(found) if found else ''))
         problems += ['MINIO_VOLUMES on %s: %s are the same server, %s.' % (h, ' and '.join(v), server)
                      for server, v in sorted(matched.items()) if len(v) > 1]
-        # A generated alias that no longer resolves proves nothing by its name. It is accepted only if
-        # a record already matched the whole inventory and the number of servers is right.
-        complete = len(matched) + len(unresolved) == len(inventory)
-        if unresolved and not (verified and complete):
+        if unresolved:
             missing.append('MINIO_VOLUMES on %s: cannot tell which servers these are: %s.' % (h, ', '.join(unresolved)))
-        elif volume_hosts and hostvars[h].get('cluster_mark') and not complete:
+        elif volume_hosts and (hostvars[h].get('cluster_mark') or recorded):
             extra = sorted(set(inventory) - set(matched))
             if extra and not missing:
                 problems.append('MINIO_VOLUMES on %s does not include %s from the inventory.' % (h, ', '.join(extra)))

@@ -399,6 +399,44 @@ class Membership(unittest.TestCase):
         moved = dict(self.ALIASES, **{'lab-pool1-node4': ['192.0.2.99']})
         self.assertIn('192.0.2.99', self.check(self.IPS, existing_volumes=self.VOLUMES, volume_ips=moved)[0])
 
+    def test_unresolved_aliases_must_be_the_recorded_ones(self):
+        """The number of aliases is right each time, and none of them resolves"""
+        record = {'servers': self.full}
+
+        def why(nodes, record=record, ips=self.IPS, **facts):
+            volumes = ' '.join('http://%s:9000/mnt/miniodisk{1...4}/minio' % n for n in nodes)
+            return self.check(ips, record, existing_volumes=volumes, **facts)
+        right = ['lab-pool1-node%d' % i for i in (1, 2, 3, 4)]
+        self.assertEqual(why(right), ('', ''))
+        self.assertEqual(why(right, {}, cluster_mark=dict(record, drives=4)), ('', ''))
+        for wrong in ('lab-pool1-node99', 'lab-pool1-node5', 'lab-pool1-node0', 'lab-pool1-node04', 'lab-pool2-node4'):
+            for i in range(4):
+                nodes = right[:i] + [wrong] + right[i + 1:]
+                self.assertIn('cannot tell which servers these are: %s.' % wrong, why(nodes)[0], nodes)
+        # the other three resolve
+        some = dict((n, self.ALIASES[n]) for n in right[:3])
+        self.assertEqual(why(right, volume_ips=some), ('', ''))
+        self.assertIn('node99', why(right[:3] + ['lab-pool1-node99'], volume_ips=some)[0])
+        # node4 resolves to the server that node1 stands for, so zulu is not in the volumes
+        self.assertIn('are the same server, alpha', why(right, volume_ips={'lab-pool1-node4': ['192.0.2.1']})[1])
+        # fewer than recorded, also when only this machine has the record
+        self.assertIn('does not include zulu', why(right[:3])[1])
+        # an old record holds only IPs, which does not prove who node1 is
+        self.assertIn('cannot tell', why(right, {'nodes': list(self.IPS.values())})[0])
+        # a record that does not match the inventory proves nothing
+        self.assertIn('cannot tell', why(right, {'servers': dict(self.full, other={'ip': '192.0.2.9', 'pool': 'pool1'})})[0])
+
+    def test_unresolved_aliases_in_two_pools(self):
+        groups, hostvars = self.inventory(self.IPS)
+        groups.update(pool1=['zulu', 'bravo'], pool2=['alpha', 'db7'])
+        record = {'servers': minio_servers(groups, hostvars)}
+        for volumes, ok in (('http://lab-pool{1...2}-node{1...2}:9000/d', True), ('http://lab-pool1-node{1...4}:9000/d', False),
+                            ('http://lab-pool{2...3}-node{1...2}:9000/d', False)):
+            for h in hostvars:
+                hostvars[h]['existing_volumes'] = volumes
+            r = minio_membership(groups, hostvars, record, list(self.IPS), 'lab')
+            self.assertEqual((r['missing'], r['problems']) == ([], []), ok, volumes)
+
     def test_same_count_different_server(self):
         swapped = dict(self.only('alpha', 'bravo', 'db7'), other='192.0.2.9')
         missing, problems = self.check(swapped, {'servers': self.full})
