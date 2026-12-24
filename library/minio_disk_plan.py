@@ -13,6 +13,7 @@ options:
   wipe: {type: bool, default: false, description: Allow unmounted, unpartitioned disks with old data}
   exclude: {type: list, elements: str, default: [], description: Device paths never to use}
   min_size_gb: {type: int, default: 1}
+  existing_only: {type: bool, default: false, description: Only list drives that already carry a MinIO label}
 '''
 
 import json
@@ -36,7 +37,8 @@ def human(size):
     return '%.1f GiB' % (size / 1024.0 ** 3)
 
 
-def make_plan(disks, drives, label_prefix, mount_prefix, wipe=False, exclude=(), min_size=0):
+def make_plan(disks, drives, label_prefix, mount_prefix, wipe=False, exclude=(), min_size=0,
+              existing_only=False):
     """disks: lsblk dicts, plus optional 'signature' (blkid) and 'holders'."""
     keep, blank, skipped, errors = {}, [], [], []
     label_re = re.compile('^%s([1-9][0-9]*)$' % re.escape(label_prefix))
@@ -62,7 +64,7 @@ def make_plan(disks, drives, label_prefix, mount_prefix, wipe=False, exclude=(),
         if match and fstype == 'xfs':
             index = int(match.group(1))
             mount = '%s%d' % (mount_prefix, index)
-            if index > drives:
+            if index > drives and not existing_only:
                 skip('labelled %s, above drives per node (%d)' % (d['label'], drives))
             elif index in keep:
                 errors.append('duplicate label %s on %s and %s' % (d['label'], keep[index]['path'], d['path']))
@@ -85,6 +87,11 @@ def make_plan(disks, drives, label_prefix, mount_prefix, wipe=False, exclude=(),
             skip('contains existing data (%s)' % fstype)
         else:
             blank.append(dict(info, action='format', had=fstype or ''))
+
+    if existing_only:
+        found = [dict(keep[i], index=i, label='%s%d' % (label_prefix, i), mount='%s%d' % (mount_prefix, i))
+                 for i in sorted(keep)]
+        return {'drives': found, 'spares': [], 'not_used': skipped + blank, 'errors': errors, 'to_format': []}
 
     # All drives must be one size: match kept drives, else the most common size.
     sizes = Counter(x['size'] for x in keep.values()) or Counter(x['size'] for x in blank)
@@ -119,6 +126,7 @@ def main():
         wipe=dict(type='bool', default=False),
         exclude=dict(type='list', elements='str', default=[]),
         min_size_gb=dict(type='int', default=1),
+        existing_only=dict(type='bool', default=False),
     ), supports_check_mode=True)
     p = module.params
 
@@ -145,7 +153,7 @@ def main():
     exclude = set(p['exclude']) | set(os.path.realpath(x) for x in p['exclude'])
     module.exit_json(changed=False, **make_plan(
         disks, p['drives'], p['label_prefix'], p['mount_prefix'],
-        p['wipe'], exclude, p['min_size_gb'] * 1024 ** 3))
+        p['wipe'], exclude, p['min_size_gb'] * 1024 ** 3, p['existing_only']))
 
 
 if __name__ == '__main__':

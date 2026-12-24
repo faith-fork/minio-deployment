@@ -58,7 +58,7 @@
 
 - name: Install TLS certificates
   ansible.builtin.copy:
-    src: "{{ artifacts_dir }}/tls/{{ item.src }}"
+    src: "{{ cluster_artifacts_dir }}/tls/{{ item.src }}"
     dest: "/opt/minio/certs/{{ item.dest }}"
     owner: root
     group: minio-user

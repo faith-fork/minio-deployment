@@ -1,0 +1,69 @@
+---
+# Used by preflight.yml and destroy-lab.yml
+- name: Check that exactly one cluster is selected
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Stop if inventories are combined
+      ansible.builtin.assert:
+        that:
+          - ansible_inventory_sources | length == 1
+          - inventory_files | length == 1
+          - inventory_source in [inventory_files | first, inventory_files | first | dirname]
+        fail_msg: >-
+          Select exactly one cluster, for example: -i inventories/lab.
+          Got: {{ ansible_inventory_sources | join(', ') }}
+          (servers defined in: {{ inventory_files | join(', ') or 'none' }})
+        quiet: true
+      vars:
+        inventory_source: "{{ ansible_inventory_sources | first | realpath }}"
+        inventory_files: >-
+          {{ groups['minio'] | default([]) | map('extract', hostvars, 'inventory_file')
+             | map('realpath') | unique | list }}
+
+    - name: Stop if the cluster has no valid name
+      ansible.builtin.assert:
+        that: cluster_name is match('^[a-z0-9][a-z0-9-]{0,30}$')
+        fail_msg: >-
+          Set minio_cluster_name in this inventory's group_vars/all.yml
+          (lowercase letters, digits and hyphens). Got: "{{ cluster_name }}"
+        success_msg: "Cluster: {{ cluster_name }}"
+      vars:
+        cluster_name: "{{ hostvars[groups['minio'] | first].minio_cluster_name | default('') }}"
+
+- name: Check passwordless root SSH
+  hosts: minio
+  gather_facts: false
+  tasks:
+    - name: Connect to each node with SSH keys only
+      ansible.builtin.ping:
+      vars:
+        ansible_ssh_common_args: "-o BatchMode=yes -o ConnectTimeout=10"
+      register: ssh_check
+      ignore_unreachable: true
+
+- name: Report SSH problems
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Stop if any node cannot be reached as root
+      ansible.builtin.assert:
+        that: ssh_failed | length == 0
+        fail_msg: |-
+          Passwordless root SSH is not working for:
+          {% for h in ssh_failed %}
+            {{ h }} ({{ hostvars[h].ansible_host | default(h) }}): {{ hostvars[h].ssh_check.msg | default('failed') | trim }}
+          {% endfor %}
+          Enable it from this machine, then run again:
+          {% for h in ssh_failed %}
+            ssh-copy-id root@{{ hostvars[h].ansible_host | default(h) }}
+          {% endfor %}
+        success_msg: Passwordless root SSH works on all nodes
+      vars:
+        ssh_failed: >-
+          {{ groups['minio'] | reject('in', groups['minio'] | map('extract', hostvars)
+             | selectattr('ssh_check.ping', 'defined') | map(attribute='inventory_hostname') | list) | list }}

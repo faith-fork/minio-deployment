@@ -1,0 +1,60 @@
+---
+# Read-only. Needs found_drives: MinIO-labelled drives on this server.
+# Sets cluster_mark (this server's ID file) and cluster_unidentified
+# (MinIO is present, but no ID file says which cluster it belongs to).
+- name: Look for the cluster ID file and an existing MinIO
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ cluster_id_file }}"
+    - /etc/default/minio
+    - /etc/systemd/system/minio.service
+    - /usr/lib/systemd/system/minio.service
+  register: cluster_files
+
+- name: Read the cluster ID file
+  ansible.builtin.slurp:
+    src: "{{ cluster_id_file }}"
+  register: cluster_id_content
+  when: cluster_files.results[0].stat.exists
+
+- name: Note which cluster this server belongs to
+  ansible.builtin.set_fact:
+    cluster_mark: "{{ (cluster_id_content.content | b64decode | from_json) if cluster_files.results[0].stat.exists else {} }}"
+    cluster_unidentified: >-
+      {{ not cluster_files.results[0].stat.exists and
+         (found_drives | length > 0 or cluster_files.results[1:] | selectattr('stat.exists') | list | length > 0) }}
+
+- name: Stop if this server belongs to another cluster
+  ansible.builtin.assert:
+    that: cluster_mark == {} or cluster_mark.name == minio_cluster_name
+    fail_msg: >-
+      {{ inventory_hostname }} ({{ ansible_host }}) belongs to cluster "{{ cluster_mark.name | default('?') }}",
+      but this inventory is for "{{ minio_cluster_name }}". Check the IPs in hosts.yml. Nothing was changed.
+    quiet: true
+
+- name: Stop if two clusters share this name
+  ansible.builtin.assert:
+    that:
+      - known_ids | length <= 1
+      - cluster_record == {} or cluster_record.nodes | intersect(inventory_ips) | length > 0
+    fail_msg: >-
+      More than one cluster is called "{{ minio_cluster_name }}". Cluster IDs found: {{ known_ids | join(', ') }}.
+      Servers recorded on this machine: {{ cluster_record.nodes | default([]) | join(', ') or 'none' }}.
+      Servers in this inventory: {{ inventory_ips | join(', ') }}.
+      Give each cluster its own minio_cluster_name. If this cluster was rebuilt with new servers,
+      delete {{ cluster_record_file }}. Nothing was changed.
+    quiet: true
+  vars:
+    inventory_ips: "{{ groups['minio'] | map('extract', hostvars, 'ansible_host') | list }}"
+    known_ids: >-
+      {{ ((ansible_play_hosts | map('extract', hostvars, 'cluster_mark') | list) + [cluster_record])
+         | selectattr('id', 'defined') | map(attribute='id') | unique | list }}
+  run_once: true
+
+- name: Warn about MinIO servers without a cluster ID
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: MinIO is already on {{ inventory_hostname }} ({{ ansible_host }}), but it has no cluster ID.
+      It may have been installed by hand or belong to another cluster.
+  when: cluster_unidentified

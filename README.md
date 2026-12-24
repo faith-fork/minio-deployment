@@ -24,6 +24,34 @@ ansible-playbook -i inventories/lab deploy-lab.yml
 
 Running step 4 again is safe: drives already labelled `MINIODISK<n>` are kept, not formatted.
 
+## Several clusters
+
+Give each cluster its own inventory folder and its own `minio_cluster_name`:
+
+```bash
+cp -r inventories/lab inventories/lab-b
+vi inventories/lab-b/group_vars/all.yml   # minio_cluster_name: lab-b
+vi inventories/lab-b/hosts.yml            # that cluster's IPs
+ansible-playbook -i inventories/lab-b preflight.yml
+```
+
+Deploy writes the cluster name and ID to `/etc/minio-cluster.json` on every server and records it
+in `artifacts/clusters/<name>/`. Every playbook then stops, without changes, if a server belongs to
+another cluster, if two clusters share a name, or if more than one inventory is selected.
+MinIO servers without an ID, such as hand-built ones, need an extra confirmation.
+
+## Destroy and reinstall
+
+```bash
+ansible-playbook -i inventories/lab destroy-lab.yml   # PERMANENTLY deletes all objects
+ansible-playbook -i inventories/lab deploy-lab.yml
+```
+
+Destroy lists every disk it will wipe and asks you to type the cluster name. It only wipes whole disks
+labelled `MINIODISK<n>`; spares and other disks are left alone. It removes MinIO, `mc`,
+node_exporter and their settings. It keeps the host setup: admin user, `/etc/hosts`, sysctl, SSH
+ports, SELinux and firewalld state. All nodes must be reachable.
+
 ## Disks
 
 Set `minio_drives_per_node`; remaining disks are listed as spares and left alone. The plan never
@@ -46,7 +74,7 @@ grows by adding a server pool, which this playbook does not do.
 - Passwords are prompted for and not stored on this machine. Enter the same MinIO password on
   later runs: a different one changes it and restarts the cluster.
 - Plain HTTP is the default. For HTTPS set `minio_tls_enabled: true`, or add
-  `-e minio_tls_enabled=true` on every run. This creates a lab CA in `artifacts/tls` (not in git):
+  `-e minio_tls_enabled=true` on every run. This creates a lab CA in `artifacts/clusters/<name>/tls` (not in git):
   back up `ca.key`, and trust `ca.crt` on clients. Switching restarts the cluster.
 - Reboot once after the first run to finish disabling SELinux.
 - Logs: `journalctl -u minio`.

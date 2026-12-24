@@ -1,0 +1,14 @@
+---
+- name: Check OS, hostname and IP address
+  ansible.builtin.assert:
+    that:
+      - ansible_os_family == 'RedHat'
+      - ansible_architecture == 'x86_64'
+      - ansible_hostname == inventory_hostname or ansible_fqdn == inventory_hostname
+      - ansible_host in ansible_all_ipv4_addresses
+    fail_msg: >-
+      Inventory says {{ inventory_hostname }} at {{ ansible_host }}, but the server reports
+      hostname {{ ansible_hostname }}, IPs {{ ansible_all_ipv4_addresses | join(', ') }},
+      {{ ansible_distribution }} {{ ansible_architecture }}.
+      Fix the inventory or run: hostnamectl set-hostname {{ inventory_hostname }}
+    quiet: true

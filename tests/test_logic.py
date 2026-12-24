@@ -60,6 +60,16 @@ class Disks(unittest.TestCase):
         self.assertTrue(plan([dict(a, mountpoint='/other')], 1)['errors'])
         self.assertTrue(plan([disk('sdb')], 1, exclude=['/dev/sdb'])['errors'])
 
+    def test_existing_only_lists_just_labelled_disks(self):
+        mine = [disk('sdb', fstype='xfs', label='MINIODISK1', mountpoint='/mnt/miniodisk1'),
+                disk('sdc', 200, fstype='xfs', label='MINIODISK20')]
+        others = [OS_DISK, disk('sdd'), disk('sde', fstype='xfs'), disk('sdf', fstype='xfs', label='DATA'),
+                  disk('sdg', fstype='ext4', label='MINIODISK3'), disk('sdh', fstype='xfs', label='MINIODISK4', pttype='gpt')]
+        p = plan(mine + others, 1, existing_only=True, wipe=True)
+        self.assertEqual([d['path'] for d in p['drives']], ['/dev/sdb', '/dev/sdc'])
+        self.assertEqual((p['errors'], p['to_format']), ([], []))
+        self.assertTrue(plan([dict(mine[0], mountpoint='/data')], 1, existing_only=True)['errors'])
+
     def test_mixed_sizes(self):
         p = plan([disk('sdb', 200), disk('sdc'), disk('sdd')], 2)
         self.assertEqual([d['path'] for d in p['drives']], ['/dev/sdc', '/dev/sdd'])

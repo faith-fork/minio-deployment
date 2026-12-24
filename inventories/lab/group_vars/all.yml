@@ -1,4 +1,7 @@
 ---
+# Unique for each cluster managed from this machine
+minio_cluster_name: lab
+
 # ---- Usual settings -------------------------------------------------------
 minio_drives_per_node: 16        # drives MinIO uses per server; the rest stay spare
 minio_exclude_disks: []          # never touch these, e.g. ["/dev/sdb"]
@@ -28,6 +31,10 @@ minio_label_prefix: MINIODISK
 minio_mount_prefix: /mnt/miniodisk
 minio_manage_disks: true         # false: drives are already mounted
 artifacts_dir: "{{ playbook_dir }}/artifacts"
+cluster_artifacts_dir: "{{ artifacts_dir }}/clusters/{{ minio_cluster_name }}"
+cluster_id_file: /etc/minio-cluster.json                      # on every server
+cluster_record_file: "{{ cluster_artifacts_dir }}/cluster.json"   # on this machine
+cluster_record: "{{ (lookup('file', cluster_record_file) | from_json) if cluster_record_file is exists else {} }}"
 minio_scheme: "{{ 'https' if minio_tls_enabled | bool else 'http' }}"
 minio_layout_info: "{{ groups['minio'] | length | minio_layout(minio_drives_per_node) }}"
 minio_volumes: >-

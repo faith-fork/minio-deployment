@@ -16,6 +16,8 @@
       prompt: "Password for the local admin user (used only when creating it)"
       private: true
       confirm: true
+  vars:
+    unidentified: "{{ ansible_play_hosts | map('extract', hostvars) | selectattr('cluster_unidentified') | map(attribute='inventory_hostname') | list }}"
   tasks:
     - name: Check passwords
       ansible.builtin.assert:
@@ -52,9 +54,29 @@
         quiet: true
       run_once: true
 
+    - name: Confirm taking over servers without a cluster ID
+      ansible.builtin.pause:
+        prompt: >-
+          MinIO without a cluster ID is on {{ unidentified | join(', ') }}. Deploying makes these servers part of
+          cluster "{{ minio_cluster_name }}" and replaces their MinIO settings.
+          Type the cluster name ({{ minio_cluster_name }}) to continue
+      register: adopt_answer
+      run_once: true
+      when:
+        - unidentified | length > 0
+        - not (minio_adopt | default(false) | bool)
+
+    - name: Stop unless the takeover was confirmed
+      ansible.builtin.assert:
+        that: adopt_answer.user_input | trim == minio_cluster_name
+        fail_msg: Not confirmed. No server was changed.
+        quiet: true
+      when: adopt_answer is not skipped
+      run_once: true
+
     - name: Confirm formatting
       ansible.builtin.pause:
-        prompt: "{{ format_count }} disk(s) marked FORMAT above will be ERASED. Type yes to continue"
+        prompt: "Cluster {{ minio_cluster_name }}: {{ format_count }} disk(s) marked FORMAT above will be ERASED. Type yes to continue"
       register: format_answer
       run_once: true
       vars:
@@ -84,6 +106,42 @@
     - name: Fetch node_exporter
       ansible.builtin.include_tasks: tasks/fetch-node-exporter.yml
       when: node_exporter_enabled
+
+- name: Record cluster identity
+  hosts: minio
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Reuse the cluster ID, or create one
+      ansible.builtin.set_fact:
+        cluster_id: "{{ existing_ids | first | default(lookup('password', '/dev/null chars=hexdigits length=32') | lower, true) }}"
+      vars:
+        existing_ids: >-
+          {{ ((ansible_play_hosts | map('extract', hostvars, 'cluster_mark') | list) + [cluster_record])
+             | selectattr('id', 'defined') | map(attribute='id') | unique | list }}
+      run_once: true
+
+    - name: Create the cluster folder on this machine
+      ansible.builtin.file:
+        path: "{{ cluster_artifacts_dir }}"
+        state: directory
+        mode: "0700"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Record the cluster on this machine
+      ansible.builtin.copy:
+        dest: "{{ cluster_record_file }}"
+        content: "{{ {'name': minio_cluster_name, 'id': cluster_id, 'nodes': groups['minio'] | map('extract', hostvars, 'ansible_host') | list} | to_nice_json }}\n"
+        mode: "0600"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Record the cluster on each server
+      ansible.builtin.copy:
+        dest: "{{ cluster_id_file }}"
+        content: "{{ {'name': minio_cluster_name, 'id': cluster_id} | to_nice_json }}\n"
+        mode: "0644"
 
 - name: Configure nodes
   hosts: minio

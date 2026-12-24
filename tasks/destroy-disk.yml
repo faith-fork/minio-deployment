@@ -1,0 +1,14 @@
+---
+- name: "Unmount {{ drive.mount }} and remove it from fstab"
+  ansible.posix.mount:
+    path: "{{ drive.mount }}"
+    state: absent
+
+- name: "Check that {{ drive.path }} is unmounted and is still {{ drive.label }}"
+  ansible.builtin.shell: |
+    ! findmnt -n -S {{ drive.path }} && [ "$(blkid -p -o value -s LABEL {{ drive.path }})" = {{ drive.label }} ]
+  changed_when: false
+
+# wipefs also refuses by itself if the disk is still in use
+- name: "Wipe {{ drive.path }}"
+  ansible.builtin.command: "wipefs -a {{ drive.path }}"

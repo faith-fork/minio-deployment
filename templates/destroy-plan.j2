@@ -1,0 +1,8 @@
+{% for d in destroy_plan.drives %}
+WIPE   {{ d.path }} {{ d.size_h }} {{ d.serial }} {{ d.label }} {{ d.mount }}
+{% else %}
+no MinIO drives found
+{% endfor %}
+{% for d in destroy_plan.not_used %}
+ignore {{ d.path }} {{ d.size_h }}: {{ d.reason | default('blank') }}
+{% endfor %}

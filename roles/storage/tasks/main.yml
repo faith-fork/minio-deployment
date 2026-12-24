@@ -18,12 +18,32 @@
   when: formatted is changed
   changed_when: false
 
-- name: Mount drives by label
+- name: Add drives to fstab
   ansible.posix.mount:
     src: "LABEL={{ item.label }}"
     path: "{{ item.mount }}"
     fstype: xfs
     # nofail: one dead drive must not stop the server from booting
+    opts: defaults,noatime,nofail
+    dump: "0"
+    passno: "2"
+    state: present
+  loop: "{{ disk_plan.drives }}"
+  loop_control:
+    label: "{{ item.label }} -> {{ item.mount }}"
+  register: fstab
+
+# Otherwise systemd can act on mount units from an earlier installation
+- name: Reload systemd mount units
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: fstab is changed
+
+- name: Mount drives by label
+  ansible.posix.mount:
+    src: "LABEL={{ item.label }}"
+    path: "{{ item.mount }}"
+    fstype: xfs
     opts: defaults,noatime,nofail
     dump: "0"
     passno: "2"

@@ -1,0 +1,147 @@
+---
+# PERMANENTLY deletes the lab cluster and every object in it.
+#   ansible-playbook -i inventories/lab destroy-lab.yml
+- name: Common checks
+  ansible.builtin.import_playbook: common-checks.yml
+
+- name: Show what will be destroyed and confirm
+  hosts: minio
+  any_errors_fatal: true
+  tasks:
+    - name: Check that this is the expected server
+      ansible.builtin.import_tasks: tasks/check-node.yml
+
+    - name: Find MinIO drives (read-only)
+      minio_disk_plan:
+        drives: "{{ minio_drives_per_node }}"
+        label_prefix: "{{ minio_label_prefix }}"
+        mount_prefix: "{{ minio_mount_prefix }}"
+        exclude: "{{ minio_exclude_disks }}"
+        existing_only: true
+      register: destroy_plan
+      when: minio_manage_disks
+
+    - name: Check which cluster this server belongs to
+      ansible.builtin.import_tasks: tasks/check-cluster.yml
+      vars:
+        found_drives: "{{ destroy_plan.drives | default([]) }}"
+
+    - name: Show drives that will be wiped
+      ansible.builtin.debug:
+        msg: "{{ lookup('template', 'templates/destroy-plan.j2').splitlines() }}"
+      when: minio_manage_disks
+
+    - name: Stop if the drives are not as expected
+      ansible.builtin.assert:
+        that: destroy_plan.errors | length == 0
+        fail_msg: "{{ destroy_plan.errors }}. Nothing was changed."
+        quiet: true
+      when: minio_manage_disks
+
+    # Without a terminal: -e minio_confirm_destroy=<cluster name>, plus
+    # -e minio_adopt=true if servers have no cluster ID
+    - name: Confirm destruction
+      ansible.builtin.pause:
+        prompt: >-
+          This PERMANENTLY deletes cluster "{{ minio_cluster_name }}" and ALL its objects on
+          {% for h in ansible_play_hosts %}{{ h }} ({{ hostvars[h].ansible_host }}){{ ', ' if not loop.last }}{% endfor %}.
+          {{ 'WARNING: no cluster ID on ' ~ unidentified | join(', ') ~ ', so check that these are the right servers. ' if unidentified
+          }}Type the cluster name ({{ minio_cluster_name }}) to continue
+      register: destroy_answer
+      run_once: true
+      when: minio_confirm_destroy is not defined
+
+    - name: Stop unless destruction was confirmed
+      ansible.builtin.assert:
+        that:
+          - (minio_confirm_destroy | default(destroy_answer.user_input | default('')) | string | trim) == minio_cluster_name
+          - minio_confirm_destroy is not defined or unidentified | length == 0 or minio_adopt | default(false) | bool
+        fail_msg: >-
+          Not confirmed. Nothing was changed.
+          {{ 'Servers without a cluster ID also need -e minio_adopt=true: ' ~ unidentified | join(', ')
+             if minio_confirm_destroy is defined and unidentified else '' }}
+        quiet: true
+      run_once: true
+  vars:
+    unidentified: "{{ ansible_play_hosts | map('extract', hostvars) | selectattr('cluster_unidentified') | map(attribute='inventory_hostname') | list }}"
+
+- name: Destroy cluster
+  hosts: minio
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Find installed services
+      ansible.builtin.service_facts:
+
+    - name: Stop and disable services
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      loop: [minio, node_exporter]
+      when: services[item ~ '.service'].status | default('not-found') != 'not-found'
+
+    - name: Unmount and wipe MinIO drives
+      ansible.builtin.include_tasks: tasks/destroy-disk.yml
+      loop: "{{ destroy_plan.drives }}"
+      loop_control:
+        loop_var: drive
+        label: "{{ drive.path }} {{ drive.label }}"
+      when: minio_manage_disks
+
+    - name: Delete data from drives this playbook does not manage
+      ansible.builtin.file:
+        path: "{{ minio_mount_prefix }}{{ item }}/minio"
+        state: absent
+      loop: "{{ range(1, minio_drives_per_node | int + 1) | list }}"
+      when: not minio_manage_disks
+
+    - name: Remove XFS retry cron job
+      ansible.builtin.cron:
+        name: MinIO XFS retry settings
+        special_time: reboot
+        state: absent
+      when: minio_manage_disks
+
+    - name: Remove MinIO and node_exporter files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/minio.service
+        - /etc/systemd/system/node_exporter.service
+        - /etc/default/minio
+        - /opt/minio/certs
+        - /var/log/minio
+        - /usr/local/bin/minio
+        - /usr/local/bin/mc
+        - /usr/local/bin/node_exporter
+        - /usr/local/sbin/minio-xfs-retry-settings.sh
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Remove service users
+      ansible.builtin.user:
+        name: "{{ item }}"
+        state: absent
+      loop: [minio-user, node_exporter]
+
+    # Last, so an interrupted destroy can still be identified and repeated
+    - name: Remove the cluster ID from the server
+      ansible.builtin.file:
+        path: "{{ cluster_id_file }}"
+        state: absent
+
+    - name: Remove the cluster record from this machine
+      ansible.builtin.file:
+        path: "{{ cluster_record_file }}"
+        state: absent
+      delegate_to: localhost
+      run_once: true
+
+    - name: Finished
+      ansible.builtin.debug:
+        msg: Cluster {{ minio_cluster_name }} destroyed. Run deploy-lab.yml to install it again.
+      run_once: true

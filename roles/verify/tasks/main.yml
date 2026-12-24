@@ -39,7 +39,8 @@
 - name: Show access details
   ansible.builtin.debug:
     msg:
+      - "Cluster: {{ minio_cluster_name }}"
       - "S3 API:  {{ minio_scheme }}://{{ ansible_host }}:{{ minio_api_port }}"
       - "Console: {{ minio_scheme }}://{{ ansible_host }}:{{ minio_console_port }}"
-      - "{{ 'CA certificate to trust: ' ~ artifacts_dir ~ '/tls/ca.crt' if minio_tls_enabled | bool else 'TLS is off: traffic, including S3 data, is not encrypted' }}"
+      - "{{ 'CA certificate to trust: ' ~ cluster_artifacts_dir ~ '/tls/ca.crt' if minio_tls_enabled | bool else 'TLS is off: traffic, including S3 data, is not encrypted' }}"
   run_once: true
